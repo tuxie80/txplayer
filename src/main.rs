@@ -5,6 +5,7 @@ mod analyzer;
 mod app;
 mod archive;
 mod audio;
+mod converter;
 mod cue;
 mod debug_log;
 mod dsd;
@@ -12,6 +13,10 @@ mod dsp;
 mod exclusive;
 mod icons;
 mod ipc;
+mod lan_airplay;
+mod lan_audio;
+mod lan_cast;
+mod lan_mdns;
 mod library;
 mod lyrics;
 mod media_controls;
@@ -21,6 +26,8 @@ mod platform;
 mod playlist_io;
 mod plugins;
 mod remote;
+mod scrobble;
+mod stream_source;
 mod tagger;
 mod theme;
 mod tray;
@@ -48,6 +55,37 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--receiver") {
+        let mut name = "TxPlayer LAN Receiver".to_string();
+        let mut port = lan_audio::TXLINK_DEFAULT_PORT;
+        let mut device = None;
+        let mut exclusive = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--name" if i + 1 < args.len() => {
+                    name = args[i + 1].clone();
+                    i += 2;
+                }
+                "--port" if i + 1 < args.len() => {
+                    if let Ok(p) = args[i + 1].parse::<u16>() {
+                        port = p;
+                    }
+                    i += 2;
+                }
+                "--device" if i + 1 < args.len() => {
+                    device = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--exclusive" => {
+                    exclusive = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        return lan_audio::run_headless_receiver(name, port, device, exclusive);
+    }
     let ephemeral = args
         .iter()
         .any(|a| a == "--screenshot" || a == "--demo-piano" || a == "--demo-spectrogram");

@@ -24,6 +24,15 @@ pub struct RemoteTrackSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct RemoteOutputOption {
+    /// `None` = System Default; `Some("...")` = local device name or `lan://...` URI.
+    pub id: Option<String>,
+    pub label: String,
+    pub active: bool,
+    pub is_lan: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct RemoteSnapshot {
     pub playing: bool,
     pub position: f64,
@@ -35,6 +44,11 @@ pub struct RemoteSnapshot {
     pub current: Option<RemoteTrackSummary>,
     pub queue: Vec<RemoteTrackSummary>,
     pub catalog_sample: Vec<RemoteTrackSummary>,
+    pub outputs: Vec<RemoteOutputOption>,
+    pub web_sink_active: bool,
+    pub stream_gen: u64,
+    pub has_cover: bool,
+    pub meta_gen: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +60,8 @@ pub enum RemoteCommand {
     SetVolume(f32),
     ToggleDspAb,
     PlayTrackId(u64),
+    SelectDevice(Option<String>),
+    RefreshLanDevices,
 }
 
 pub struct LanRemoteServer {
@@ -85,6 +101,7 @@ impl LanRemoteServer {
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.lan_url = None;
+        crate::lan_audio::LanDeviceRegistry::global().set_web_sink_available(false, None);
     }
 
     pub fn start(&mut self, port: u16) {
@@ -100,8 +117,10 @@ impl LanRemoteServer {
         };
         let _ = listener.set_nonblocking(true);
         self.last_error = None;
-        let ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".into());
-        self.lan_url = Some(format!("http://{ip}:{port}"));
+        let ip = crate::lan_audio::effective_lan_ip();
+        let url = format!("http://{ip}:{port}");
+        self.lan_url = Some(url.clone());
+        crate::lan_audio::LanDeviceRegistry::global().set_web_sink_available(true, Some(&url));
 
         let flag = Arc::new(AtomicBool::new(true));
         self.running = flag.clone();
@@ -113,10 +132,14 @@ impl LanRemoteServer {
             .spawn(move || {
                 while flag.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-                            handle_http_client(&mut stream, &snap, &tx);
+                        Ok((stream, _)) => {
+                            let snap_c = Arc::clone(&snap);
+                            let tx_c = tx.clone();
+                            let _ = thread::Builder::new()
+                                .name("txplayer-lan-client".into())
+                                .spawn(move || {
+                                    handle_http_client(stream, &snap_c, &tx_c);
+                                });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(35));
@@ -230,6 +253,15 @@ pub fn dispatch_remote_request(
                     .ok()
                     .map(|id| tx.send(RemoteCommand::PlayTrackId(id)).is_ok())
                     .unwrap_or(false),
+                "output" => {
+                    let target = if val.is_empty() || val == "__default__" {
+                        None
+                    } else {
+                        Some(val)
+                    };
+                    tx.send(RemoteCommand::SelectDevice(target)).is_ok()
+                }
+                "refresh_lan" => tx.send(RemoteCommand::RefreshLanDevices).is_ok(),
                 _ => false,
             };
             (
@@ -243,10 +275,12 @@ pub fn dispatch_remote_request(
 }
 
 fn handle_http_client(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     snapshot: &Arc<Mutex<RemoteSnapshot>>,
     tx: &Sender<RemoteCommand>,
 ) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
     let mut buf = [0u8; 2048];
     let Ok(n) = stream.read(&mut buf) else {
         return;
@@ -256,6 +290,34 @@ fn handle_http_client(
     }
     let req = String::from_utf8_lossy(&buf[..n]);
     let line = req.lines().next().unwrap_or("GET / HTTP/1.1");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
+
+    if path == "/api/stream.wav" {
+        let head_only = method.eq_ignore_ascii_case("HEAD");
+        let hub = crate::lan_audio::LiveAudioHub::web_sink();
+        crate::lan_audio::serve_live_wav_http_client(&mut stream, &hub, head_only, false);
+        return;
+    }
+    if path == "/api/cover.jpg" {
+        if let Some(jpeg) = crate::lan_audio::LiveMetaHub::global().cover_jpeg() {
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                jpeg.len()
+            );
+            if stream.write_all(hdr.as_bytes()).is_ok() && !method.eq_ignore_ascii_case("HEAD") {
+                let _ = stream.write_all(&jpeg);
+            }
+        } else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        return;
+    }
+
     let snap = snapshot
         .lock()
         .map(|g| g.clone())
@@ -268,7 +330,7 @@ fn handle_http_client(
     let _ = stream.write_all(resp.as_bytes());
 }
 
-const REMOTE_UI_HTML: &str = r#"<!doctype html>
+const REMOTE_UI_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>TxPlayer LAN Remote</title>
 <style>
@@ -290,8 +352,13 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 </style></head><body>
 <div class="top"><span class="brand">TxPlayer · LAN Remote</span><span class="badge">LOCAL WI-FI</span></div>
 <div class="card">
-  <div class="title" id="t">Not Playing</div>
-  <div class="sub" id="a">—</div>
+  <div style="display:flex;gap:12px;align-items:center;margin-bottom:10px">
+    <img id="cov" style="width:64px;height:64px;border-radius:8px;object-fit:cover;border:1px solid var(--brd);display:none" alt="">
+    <div style="min-width:0;flex:1">
+      <div class="title" id="t">Not Playing</div>
+      <div class="sub" id="a">—</div>
+    </div>
+  </div>
   <div class="sig" id="s">Signal Path: Standby</div>
   <input id="seek" type="range" min="0" max="100" value="0">
   <div class="row"><span id="pos">0:00</span><span id="dur">0:00</span></div>
@@ -305,14 +372,40 @@ input[type=range]{width:100%;accent-color:var(--acc)}
   <input id="vol" type="range" min="0" max="100" value="100">
 </div>
 <div class="card">
+  <div class="row" style="margin-bottom:6px"><span>OUTPUT SPEAKER (LOCAL &amp; LAN)</span><a href="#" onclick="cmd('refresh_lan');return false" style="color:var(--acc);text-decoration:none">Refresh LAN</a></div>
+  <select id="out" class="search" onchange="switchOut(this.value)"></select>
+  <div class="ctrls" style="margin:4px 0 0">
+    <button id="listen" onclick="toggleWebSink()" style="width:100%">🔊 Play Audio on This Device (Web Sink)</button>
+  </div>
+  <audio id="aud" preload="none" style="display:none"></audio>
+</div>
+<div class="card">
   <input class="search" id="q" placeholder="Search library tracks…" oninput="doSearch()">
   <div id="list"></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=s=>{s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
-let busy=false;
+let busy=false, listening=false, lastGen=0, lastMetaGen=0, outSig='';
 async function cmd(a,v){await fetch('/api/cmd?action='+a+(v!==undefined?'&val='+encodeURIComponent(v):''),{method:'POST'});poll();}
+function switchOut(v){cmd('output',v);}
+async function toggleWebSink(){
+  const aud=$('aud');
+  if(!listening){
+    listening=true;
+    await cmd('output','lan://websink/remote');
+    aud.src='/api/stream.wav?t='+Date.now();
+    try{await aud.play();}catch(_){}
+    $('listen').textContent='⏹ Stop Listening on This Device';
+    $('listen').className='pri';
+  }else{
+    listening=false;
+    aud.pause(); aud.removeAttribute('src'); aud.load();
+    await cmd('output','__default__');
+    $('listen').textContent='🔊 Play Audio on This Device (Web Sink)';
+    $('listen').className='';
+  }
+}
 $('vol').addEventListener('change',e=>cmd('vol',(e.target.value/100).toFixed(2)));
 $('seek').addEventListener('change',e=>cmd('seek',e.target.value));
 async function doSearch(){
@@ -326,17 +419,34 @@ async function poll(){
     const r=await fetch('/api/status'); const d=await r.json();
     $('t').textContent=d.current?d.current.title:'Standby';
     $('a').textContent=d.current?(d.current.artist+' · '+d.current.album):'Select a track below';
+    if(d.has_cover){
+      if(d.meta_gen!==lastMetaGen){lastMetaGen=d.meta_gen;$('cov').src='/api/cover.jpg?m='+d.meta_gen;}
+      $('cov').style.display='block';
+    }else{$('cov').style.display='none';}
     $('s').textContent=d.signal_path||('DSP: '+d.dsp_summary);
     $('pp').textContent=d.playing?'Pause':'Play';
     $('dsp').textContent=d.dsp_active?'DSP: ON':'DSP: OFF';
     $('seek').max=Math.max(1,Math.floor(d.duration||1)); $('seek').value=Math.floor(d.position||0);
     $('pos').textContent=fmt(d.position); $('dur').textContent=fmt(d.duration);
     $('vol').value=Math.round((d.volume||0)*100); $('vl').textContent=$('vol').value+'%';
+    if(Array.isArray(d.outputs)){
+      const sig=JSON.stringify(d.outputs);
+      if(sig!==outSig){
+        outSig=sig;
+        $('out').innerHTML=d.outputs.map(o=>`<option value="${o.id===null?'__default__':o.id.replace(/"/g,'&quot;')}"${o.active?' selected':''}>${o.is_lan?'📡 ':''}${o.label}</option>`).join('');
+      }
+    }
+    if(listening && d.stream_gen && d.stream_gen!==lastGen){
+      lastGen=d.stream_gen;
+      const aud=$('aud');
+      aud.src='/api/stream.wav?g='+d.stream_gen+'&t='+Date.now();
+      aud.play().catch(()=>{});
+    }
   }catch(_){}
   busy=false;
 }
 poll(); doSearch(); setInterval(poll, 1200);
-</script></body></html>"#;
+</script></body></html>"##;
 
 #[cfg(test)]
 mod tests {
@@ -370,6 +480,16 @@ mod tests {
                 format: "FLAC · 24/96".into(),
                 dr: Some(14),
             }],
+            outputs: vec![RemoteOutputOption {
+                id: Some("lan://txlink/192.168.1.50:7880".into()),
+                label: "Klipsch R-41PM [TxLink]".into(),
+                active: true,
+                is_lan: true,
+            }],
+            web_sink_active: false,
+            stream_gen: 1,
+            has_cover: false,
+            meta_gen: 1,
         };
 
         let (st, ct, body) = dispatch_remote_request("GET /api/status HTTP/1.1", &snap, &tx);
@@ -394,5 +514,23 @@ mod tests {
             Ok(RemoteCommand::SetVolume(v)) => assert!((v - 0.65).abs() < 1e-4),
             other => panic!("unexpected cmd: {other:?}"),
         }
+
+        let (st5, _, _) = dispatch_remote_request(
+            "POST /api/cmd?action=output&val=lan%3A%2F%2Ftxlink%2F192.168.1.50%3A7880 HTTP/1.1",
+            &snap,
+            &tx,
+        );
+        assert_eq!(st5, "200 OK");
+        match rx.try_recv() {
+            Ok(RemoteCommand::SelectDevice(Some(id))) => {
+                assert_eq!(id, "lan://txlink/192.168.1.50:7880");
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let (st6, _, _) =
+            dispatch_remote_request("POST /api/cmd?action=refresh_lan HTTP/1.1", &snap, &tx);
+        assert_eq!(st6, "200 OK");
+        assert!(matches!(rx.try_recv(), Ok(RemoteCommand::RefreshLanDevices)));
     }
 }

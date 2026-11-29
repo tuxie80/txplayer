@@ -1181,6 +1181,85 @@ fn parse_id3_apic(body: &[u8]) -> Option<(Vec<u8>, String)> {
     ))
 }
 
+/// Seamless on-the-fly decoder for **DST-compressed SACD `.iso`** discs using `sacd_extract`.
+/// Extracts and caches the requested stereo track as `.dsf` in `<temp>/txplayer_sacd_cache/`
+/// and plays it through TxPlayer's pure-Rust 64-bit Blackman-Harris LUT FIR `DsdPcmDecoder`.
+pub fn open_sacd_dst_pcm_decoder(
+    iso_path: &Path,
+    cue_start_secs: f64,
+    info: &SacdIsoInfo,
+) -> Result<(DsdPcmDecoder, bool)> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::process::{Command, Stdio};
+
+    let mut hasher = DefaultHasher::new();
+    iso_path.to_string_lossy().hash(&mut hasher);
+    if let Ok(meta) = std::fs::metadata(iso_path) {
+        meta.len().hash(&mut hasher);
+    }
+    let disc_hash = format!("{:016x}", hasher.finish());
+
+    let mut accum = 0.0_f64;
+    let mut track_num: usize = 1;
+    for (idx, t) in info.tracks.iter().enumerate() {
+        if cue_start_secs < accum + t.duration_secs - 0.25 {
+            track_num = idx + 1;
+            break;
+        }
+        accum += t.duration_secs;
+        track_num = idx + 1;
+    }
+
+    let cache_dir = std::env::temp_dir()
+        .join("txplayer_sacd_cache")
+        .join(format!("{disc_hash}_t{track_num:02}"));
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    let find_dsf = |dir: &Path| -> Option<std::path::PathBuf> {
+        walkdir::WalkDir::new(dir)
+            .max_depth(3)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .map(|e| e.into_path())
+            .find(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dsf"))
+            })
+    };
+
+    if let Some(cached) = find_dsf(&cache_dir) {
+        return Ok((DsdPcmDecoder::open(&cached)?, true));
+    }
+
+    let output = Command::new("sacd_extract")
+        .args(["-2", "-s", "-c", "-t", &track_num.to_string(), "-i"])
+        .arg(iso_path)
+        .current_dir(&cache_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| {
+            anyhow!(
+                "SACD ISO uses DST compression — install `sacd_extract` on your PATH for automatic on-the-fly playback"
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "sacd_extract failed decoding DST track {track_num}: {}",
+            stderr.trim()
+        ));
+    }
+
+    let extracted = find_dsf(&cache_dir)
+        .ok_or_else(|| anyhow!("sacd_extract completed but produced no .dsf for track {track_num}"))?;
+    Ok((DsdPcmDecoder::open(&extracted)?, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

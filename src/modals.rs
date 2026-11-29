@@ -769,6 +769,14 @@ pub struct SettingsViewActions {
     pub import_autoeq: bool,
     pub import_wav_ir: bool,
     pub lan_remote_changed: bool,
+    pub txlink_receiver_changed: bool,
+    pub lan_config_changed: bool,
+    pub scrobble_changed: bool,
+    pub add_manual_txlink: Option<(String, String)>,
+    pub add_manual_upnp: Option<String>,
+    pub add_manual_cast: Option<(String, String)>,
+    pub add_manual_airplay: Option<(String, String)>,
+    pub remove_manual_lan: Option<String>,
     pub save_device_profile: Option<String>,
     pub clear_device_profile: Option<String>,
 }
@@ -799,6 +807,10 @@ pub fn show_settings_window(
     tool_health: &ToolHealth,
     lan_remote_url: Option<&str>,
     lan_remote_err: Option<&str>,
+    txlink_status: &crate::lan_audio::TxLinkReceiverStatus,
+    scrobble_status: &crate::scrobble::ScrobbleStatus,
+    manual_lan_name: &mut String,
+    manual_lan_addr: &mut String,
 ) -> SettingsViewActions {
     let mut actions = SettingsViewActions {
         theme_changed: None,
@@ -815,6 +827,14 @@ pub fn show_settings_window(
         import_autoeq: false,
         import_wav_ir: false,
         lan_remote_changed: false,
+        txlink_receiver_changed: false,
+        lan_config_changed: false,
+        scrobble_changed: false,
+        add_manual_txlink: None,
+        add_manual_upnp: None,
+        add_manual_cast: None,
+        add_manual_airplay: None,
+        remove_manual_lan: None,
         save_device_profile: None,
         clear_device_profile: None,
     };
@@ -1228,7 +1248,7 @@ pub fn show_settings_window(
                         .corner_radius(6.0)
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
-                            ScrollArea::vertical().max_height(105.0).show(ui, |ui| {
+                            ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
                                 let is_default = preferred_device.is_none();
                                 let default_label = match default_output_device_name() {
                                     Some(name) => format!("System Default ({name})"),
@@ -1244,13 +1264,34 @@ pub fn show_settings_window(
                                         actions.device_changed = Some(Some(dev.clone()));
                                     }
                                 }
+                                let lan_devices = crate::lan_audio::LanDeviceRegistry::global().list();
+                                if !lan_devices.is_empty() {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("LAN SPEAKERS (DLNA · Cast · AirPlay · TxLink · Web)")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(palette.accent),
+                                    );
+                                    for lan in lan_devices {
+                                        let selected = preferred_device.as_deref() == Some(lan.id.as_str());
+                                        if ui.selectable_label(selected, lan.picker_label()).clicked() {
+                                            actions.device_changed = Some(Some(lan.id.clone()));
+                                        }
+                                    }
+                                }
                             });
                         });
                     ui.add_space(5.0);
                     ui.horizontal_wrapped(|ui| {
+                        let scanning_lan = crate::lan_audio::LanDeviceRegistry::global().is_scanning();
                         if pill_button(
                             ui,
-                            "Refresh Output Devices",
+                            if scanning_lan {
+                                "Scanning LAN…"
+                            } else {
+                                "Refresh Output & LAN"
+                            },
                             Some(Icon::Refresh),
                             PillStyle::Secondary,
                             palette,
@@ -1258,6 +1299,7 @@ pub fn show_settings_window(
                         .clicked()
                         {
                             *available_devices = list_output_devices();
+                            crate::lan_audio::LanDeviceRegistry::global().refresh_async();
                         }
                         let prev_lin = *linear_volume;
                         aligned_checkbox_row(
@@ -1273,7 +1315,8 @@ pub fn show_settings_window(
 
                     // Per-Output Device Audio Profile Bar
                     let active_dev_name = preferred_device
-                        .clone()
+                        .as_deref()
+                        .map(crate::lan_audio::display_name_for_device_id)
                         .or_else(default_output_device_name)
                         .unwrap_or_else(|| "System Default".to_string());
                     ui.add_space(6.0);
@@ -1341,6 +1384,55 @@ pub fn show_settings_window(
                                 }
                             });
                         });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // 5.1 / 7.1 Surround Downmix Engine
+                    ui.label(
+                        RichText::new("5.1 / 7.1 SURROUND DOWNMIX (FOR STEREO SPEAKERS & HEADPHONES)")
+                            .size(10.0)
+                            .strong()
+                            .color(palette.faint),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for &mode in crate::plugins::SurroundDownmixMode::ALL {
+                            let active = plugins.dsp.surround_downmix == mode;
+                            if pill_button(
+                                ui,
+                                mode.name(),
+                                None,
+                                if active {
+                                    PillStyle::Active
+                                } else {
+                                    PillStyle::Secondary
+                                },
+                                palette,
+                            )
+                            .on_hover_text(mode.detail())
+                            .clicked()
+                            {
+                                plugins.dsp.surround_downmix = mode;
+                                actions.dsp_changed = true;
+                            }
+                        }
+                    });
+                    if plugins.dsp.surround_downmix
+                        != crate::plugins::SurroundDownmixMode::DirectPassThrough
+                    {
+                        let prev_lfe = plugins.dsp.surround_lfe_mix;
+                        aligned_checkbox_row(
+                            ui,
+                            &mut plugins.dsp.surround_lfe_mix,
+                            "Include .1 LFE subwoofer channel (-6 dB peak-normalized)",
+                            palette,
+                        );
+                        if plugins.dsp.surround_lfe_mix != prev_lfe {
+                            actions.dsp_changed = true;
+                        }
+                    }
 
                     ui.add_space(10.0);
                     ui.separator();
@@ -2328,6 +2420,488 @@ pub fn show_settings_window(
                             }
                         });
                     });
+                    ui.add_space(6.0);
+
+                    // 6. LAN Speakers, UPnP/DLNA, Chromecast, AirPlay & TxLink Audio Bridge
+                    plugin_section_card(
+                        ui,
+                        "LAN SPEAKERS & AUDIO BRIDGES (DLNA · CAST · AIRPLAY · TXLINK · WEB)",
+                        palette,
+                        |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Stream lossless audio to UPnP/DLNA speakers, Chromecast/Google TV, AirPlay 1 (RAOP), another PC/Mac/Raspberry Pi running TxLink Receiver (e.g. plugged into Klipsch R-41PM via USB-B or Optical), or any LAN browser via Web Remote.",
+                                )
+                                .size(10.5)
+                                .color(palette.muted),
+                            );
+                            ui.add_space(4.0);
+
+                            let prev_rx = plugins.txlink_receiver_enabled;
+                            aligned_checkbox_row(
+                                ui,
+                                &mut plugins.txlink_receiver_enabled,
+                                "Enable TxLink Receiver on this machine (accept lossless 32-bit PCM up to 384 kHz over LAN)",
+                                palette,
+                            );
+                            if plugins.txlink_receiver_enabled != prev_rx {
+                                actions.txlink_receiver_changed = true;
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Name:").size(11.0).color(palette.text_secondary));
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut plugins.txlink_receiver_name)
+                                            .desired_width(165.0),
+                                    )
+                                    .changed()
+                                    && plugins.txlink_receiver_enabled
+                                {
+                                    actions.txlink_receiver_changed = true;
+                                }
+                                ui.label(RichText::new("Port:").size(11.0).color(palette.text_secondary));
+                                let mut rx_port = plugins.txlink_receiver_port as i32;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut rx_port)
+                                            .range(1024..=65535)
+                                            .speed(1),
+                                    )
+                                    .changed()
+                                {
+                                    plugins.txlink_receiver_port = rx_port as u16;
+                                    if plugins.txlink_receiver_enabled {
+                                        actions.txlink_receiver_changed = true;
+                                    }
+                                }
+                                let prev_ex = plugins.txlink_receiver_exclusive;
+                                aligned_checkbox_row(
+                                    ui,
+                                    &mut plugins.txlink_receiver_exclusive,
+                                    "Exclusive DAC",
+                                    palette,
+                                );
+                                if plugins.txlink_receiver_exclusive != prev_ex
+                                    && plugins.txlink_receiver_enabled
+                                {
+                                    actions.txlink_receiver_changed = true;
+                                }
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Receiver Output:")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                let cur_rx_label = plugins
+                                    .txlink_receiver_device
+                                    .as_deref()
+                                    .unwrap_or("System Default");
+                                egui::ComboBox::from_id_salt("txlink_rx_device_combo")
+                                    .selected_text(cur_rx_label)
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                plugins.txlink_receiver_device.is_none(),
+                                                "System Default",
+                                            )
+                                            .clicked()
+                                        {
+                                            plugins.txlink_receiver_device = None;
+                                            if plugins.txlink_receiver_enabled {
+                                                actions.txlink_receiver_changed = true;
+                                            }
+                                        }
+                                        for dev in available_devices.iter() {
+                                            let sel = plugins.txlink_receiver_device.as_deref()
+                                                == Some(dev.as_str());
+                                            if ui.selectable_label(sel, dev).clicked() {
+                                                plugins.txlink_receiver_device = Some(dev.clone());
+                                                if plugins.txlink_receiver_enabled {
+                                                    actions.txlink_receiver_changed = true;
+                                                }
+                                            }
+                                        }
+                                    });
+                                if txlink_status.running {
+                                    let msg = match (&txlink_status.connected_peer, &txlink_status.active_format) {
+                                        (Some(peer), Some(fmt)) => format!("Streaming from {peer} · {fmt}"),
+                                        _ => format!(
+                                            "Listening: {}",
+                                            txlink_status.lan_address.as_deref().unwrap_or("active")
+                                        ),
+                                    };
+                                    ui.label(
+                                        RichText::new(msg)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(palette.hires_gold),
+                                    );
+                                } else if let Some(ref err) = txlink_status.last_error {
+                                    ui.label(RichText::new(err).size(10.5).color(palette.danger));
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Headless bridge CLI: txplayer --receiver --name \"Klipsch R-41PM\" --port 7880")
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(palette.faint),
+                            );
+                            ui.separator();
+
+                            ui.label(
+                                RichText::new("MANUAL LAN SPEAKER (IF MULTICAST / SSDP IS BLOCKED)")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(palette.faint),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(manual_lan_name)
+                                        .hint_text("Speaker Name (e.g. Klipsch R-41PM)")
+                                        .desired_width(155.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(manual_lan_addr)
+                                        .hint_text("192.168.1.50:7880 or http://.../desc.xml")
+                                        .desired_width(205.0),
+                                );
+                                if pill_button(ui, "+ TxLink", None, PillStyle::Active, palette)
+                                    .clicked()
+                                    && !manual_lan_addr.trim().is_empty()
+                                {
+                                    actions.add_manual_txlink = Some((
+                                        manual_lan_name.trim().to_string(),
+                                        manual_lan_addr.trim().to_string(),
+                                    ));
+                                }
+                                if pill_button(ui, "+ DLNA URL", None, PillStyle::Secondary, palette)
+                                    .clicked()
+                                    && !manual_lan_addr.trim().is_empty()
+                                {
+                                    actions.add_manual_upnp = Some(manual_lan_addr.trim().to_string());
+                                }
+                                if pill_button(ui, "+ Cast", None, PillStyle::Secondary, palette)
+                                    .on_hover_text("Add Chromecast by IP (defaults to port 8009)")
+                                    .clicked()
+                                    && !manual_lan_addr.trim().is_empty()
+                                {
+                                    actions.add_manual_cast = Some((
+                                        manual_lan_name.trim().to_string(),
+                                        manual_lan_addr.trim().to_string(),
+                                    ));
+                                }
+                                if pill_button(ui, "+ AirPlay", None, PillStyle::Secondary, palette)
+                                    .on_hover_text("Add AirPlay 1 / RAOP speaker by IP (defaults to port 5000)")
+                                    .clicked()
+                                    && !manual_lan_addr.trim().is_empty()
+                                {
+                                    actions.add_manual_airplay = Some((
+                                        manual_lan_name.trim().to_string(),
+                                        manual_lan_addr.trim().to_string(),
+                                    ));
+                                }
+                            });
+
+                            let manuals = crate::lan_audio::LanDeviceRegistry::global().manual_devices();
+                            if !manuals.is_empty() {
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for dev in manuals {
+                                        if pill_button(
+                                            ui,
+                                            &format!("{} ×", dev.short_display_name()),
+                                            None,
+                                            PillStyle::Secondary,
+                                            palette,
+                                        )
+                                        .on_hover_text("Click to remove saved manual LAN speaker")
+                                        .clicked()
+                                        {
+                                            actions.remove_manual_lan = Some(dev.id);
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("LAN STREAMING OPTIONS & MULTI-NIC OVERRIDE")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(palette.faint),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Advertise LAN IP:")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut plugins.lan_advertise_ip)
+                                            .hint_text("Auto (e.g. 192.168.1.25 if using VPN/WSL)")
+                                            .desired_width(210.0),
+                                    )
+                                    .changed()
+                                {
+                                    actions.lan_config_changed = true;
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Active: {}",
+                                        crate::lan_audio::effective_lan_ip()
+                                    ))
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(palette.hires_gold),
+                                );
+                            });
+                            let prev_hwv = plugins.lan_hardware_volume;
+                            aligned_checkbox_row(
+                                ui,
+                                &mut plugins.lan_hardware_volume,
+                                "Hardware Volume Sync (DLNA RenderingControl & Chromecast SET_VOLUME at 0.0 dBFS)",
+                                palette,
+                            );
+                            if plugins.lan_hardware_volume != prev_hwv {
+                                actions.lan_config_changed = true;
+                            }
+                            let prev_pt = plugins.lan_bit_perfect_passthrough;
+                            aligned_checkbox_row(
+                                ui,
+                                &mut plugins.lan_bit_perfect_passthrough,
+                                "Bit-Perfect Original File Pass-Through (DLNA & Chromecast HTTP Range for FLAC/WAV/AIFF)",
+                                palette,
+                            );
+                            if plugins.lan_bit_perfect_passthrough != prev_pt {
+                                actions.lan_config_changed = true;
+                            }
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("MULTI-ROOM TXLINK SYNC GROUP (PER-ROOM DELAY ALIGNMENT)")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(palette.faint),
+                            );
+                            let mut remove_room_idx = None;
+                            for (idx, room) in plugins.multiroom_members.iter_mut().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    let prev_en = room.enabled;
+                                    if ui.checkbox(&mut room.enabled, "").changed()
+                                        || room.enabled != prev_en
+                                    {
+                                        actions.lan_config_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{} ({})", room.name, room.address))
+                                            .size(10.5)
+                                            .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new("Delay:")
+                                            .size(10.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    let mut d_ms = room.delay_ms as i32;
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut d_ms)
+                                                .range(0..=500)
+                                                .suffix(" ms")
+                                                .speed(1),
+                                        )
+                                        .changed()
+                                    {
+                                        room.delay_ms = d_ms.clamp(0, 500) as u16;
+                                        actions.lan_config_changed = true;
+                                    }
+                                    if pill_button(ui, "×", None, PillStyle::Secondary, palette)
+                                        .clicked()
+                                    {
+                                        remove_room_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = remove_room_idx {
+                                plugins.multiroom_members.remove(idx);
+                                actions.lan_config_changed = true;
+                            }
+
+                            let tx_candidates: Vec<crate::lan_audio::LanDevice> =
+                                crate::lan_audio::LanDeviceRegistry::global()
+                                    .list()
+                                    .into_iter()
+                                    .filter(|d| {
+                                        d.protocol == crate::lan_audio::LanProtocol::TxLink
+                                            && !plugins
+                                                .multiroom_members
+                                                .iter()
+                                                .any(|m| m.address == d.address)
+                                    })
+                                    .collect();
+                            if !tx_candidates.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Add room:")
+                                            .size(10.0)
+                                            .color(palette.muted),
+                                    );
+                                    for cand in tx_candidates {
+                                        if pill_button(
+                                            ui,
+                                            &format!("+ {}", cand.name),
+                                            None,
+                                            PillStyle::Secondary,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            plugins.multiroom_members.push(
+                                                crate::lan_audio::MultiRoomMember {
+                                                    device_id: cand.id,
+                                                    name: cand.name,
+                                                    address: cand.address,
+                                                    delay_ms: 0,
+                                                    enabled: true,
+                                                },
+                                            );
+                                            actions.lan_config_changed = true;
+                                        }
+                                    }
+                                });
+                            } else if plugins.multiroom_members.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "Discover or manually add TxLink receivers above, then group them here for synchronized Multi-Room playback.",
+                                    )
+                                    .size(10.0)
+                                    .color(palette.faint),
+                                );
+                            }
+                        },
+                    );
+                    ui.add_space(6.0);
+
+                    // 7. Opt-In Scrobbling (ListenBrainz & Last.fm — OFF by default)
+                    plugin_section_card(
+                        ui,
+                        "SCROBBLING — LISTENBRAINZ & LAST.FM (OPT-IN, OFF BY DEFAULT)",
+                        palette,
+                        |ui| {
+                            let prev_lb = plugins.scrobble.listenbrainz_enabled;
+                            aligned_checkbox_row(
+                                ui,
+                                &mut plugins.scrobble.listenbrainz_enabled,
+                                "Enable ListenBrainz scrobbling (submits Now Playing + listens at 50% / 4 min)",
+                                palette,
+                            );
+                            if plugins.scrobble.listenbrainz_enabled != prev_lb {
+                                actions.scrobble_changed = true;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("User Token:")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut plugins.scrobble.listenbrainz_token,
+                                        )
+                                        .password(true)
+                                        .hint_text("ListenBrainz user token")
+                                        .desired_width(240.0),
+                                    )
+                                    .changed()
+                                {
+                                    actions.scrobble_changed = true;
+                                }
+                            });
+
+                            ui.separator();
+                            let prev_lfm = plugins.scrobble.lastfm_enabled;
+                            aligned_checkbox_row(
+                                ui,
+                                &mut plugins.scrobble.lastfm_enabled,
+                                "Enable Last.fm scrobbling (API Key + Secret + Session Key)",
+                                palette,
+                            );
+                            if plugins.scrobble.lastfm_enabled != prev_lfm {
+                                actions.scrobble_changed = true;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut plugins.scrobble.lastfm_api_key,
+                                        )
+                                        .hint_text("API Key")
+                                        .desired_width(130.0),
+                                    )
+                                    .changed()
+                                {
+                                    actions.scrobble_changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut plugins.scrobble.lastfm_api_secret,
+                                        )
+                                        .password(true)
+                                        .hint_text("Shared Secret")
+                                        .desired_width(130.0),
+                                    )
+                                    .changed()
+                                {
+                                    actions.scrobble_changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut plugins.scrobble.lastfm_session_key,
+                                        )
+                                        .password(true)
+                                        .hint_text("Session Key (sk)")
+                                        .desired_width(130.0),
+                                    )
+                                    .changed()
+                                {
+                                    actions.scrobble_changed = true;
+                                }
+                            });
+
+                            if scrobble_status.scrobbled_count > 0
+                                || scrobble_status.last_error.is_some()
+                            {
+                                ui.add_space(3.0);
+                                if let Some(ref err) = scrobble_status.last_error {
+                                    ui.label(
+                                        RichText::new(format!("Last scrobble error: {err}"))
+                                            .size(10.0)
+                                            .color(palette.danger),
+                                    );
+                                } else if let Some(ref ev) = scrobble_status.last_event {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Scrobbled {} track(s) · Last: {ev}",
+                                            scrobble_status.scrobbled_count
+                                        ))
+                                        .size(10.0)
+                                        .monospace()
+                                        .color(palette.hires_gold),
+                                    );
+                                }
+                            }
+                        },
+                    );
                 }
                 SettingsTab::LibraryTags => {
                     ui.label(
@@ -4476,7 +5050,7 @@ pub fn show_device_picker_popover(
         "audio_output_popover",
         "Audio Output Device",
         Icon::Device,
-        310.0,
+        345.0,
         anchor_rect,
         transport_height + 12.0,
         open,
@@ -4484,7 +5058,7 @@ pub fn show_device_picker_popover(
         |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Hot-switch {AUDIO_BACKEND_NAME} output without interrupting playback."
+                    "Hot-switch {AUDIO_BACKEND_NAME} or LAN speaker output without interrupting playback."
                 ))
                 .size(10.5)
                 .color(palette.muted),
@@ -4530,11 +5104,21 @@ pub fn show_device_picker_popover(
                 resp.clicked()
             };
 
+            let lan_reg = crate::lan_audio::LanDeviceRegistry::global();
+            let lan_devices = lan_reg.list();
+            let scanning_lan = lan_reg.is_scanning();
+
             ScrollArea::vertical()
                 .id_salt("device_popover_scroll")
-                .max_height(155.0)
+                .max_height(225.0)
                 .show(ui, |ui| {
                     ui.style_mut().spacing.item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new("LOCAL OUTPUTS")
+                            .size(9.0)
+                            .strong()
+                            .color(palette.faint),
+                    );
                     let is_default = preferred_device.is_none();
                     let default_label = match default_output_device_name() {
                         Some(name) => format!("System Default ({name})"),
@@ -4552,13 +5136,54 @@ pub fn show_device_picker_popover(
                             should_close = true;
                         }
                     }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("LAN SPEAKERS (DLNA · Cast · AirPlay · TxLink · Web)")
+                                .size(9.0)
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        if scanning_lan {
+                            ui.label(
+                                RichText::new("Scanning…")
+                                    .size(9.0)
+                                    .monospace()
+                                    .color(palette.hires_gold),
+                            );
+                        }
+                    });
+                    if lan_devices.is_empty() {
+                        ui.label(
+                            RichText::new(if scanning_lan {
+                                "Discovering DLNA, Chromecast, AirPlay & TxLink speakers on your LAN…"
+                            } else {
+                                "No LAN speakers found. Turn on a DLNA/Cast/AirPlay speaker, TxLink Receiver, or LAN Remote."
+                            })
+                            .size(10.0)
+                            .color(palette.faint),
+                        );
+                    } else {
+                        for lan in lan_devices {
+                            let selected = preferred_device.as_deref() == Some(lan.id.as_str());
+                            if draw_device_row(ui, &lan.picker_label(), selected) {
+                                chosen = Some(Some(lan.id.clone()));
+                                should_close = true;
+                            }
+                        }
+                    }
                 });
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if pill_button(
                     ui,
-                    "Refresh Devices",
+                    if scanning_lan {
+                        "Scanning LAN…"
+                    } else {
+                        "Refresh & Scan LAN"
+                    },
                     Some(Icon::Refresh),
                     PillStyle::Secondary,
                     palette,
@@ -4566,6 +5191,7 @@ pub fn show_device_picker_popover(
                 .clicked()
                 {
                     *available_devices = list_output_devices();
+                    lan_reg.refresh_async();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -6772,6 +7398,10 @@ pub enum PaletteCommand {
     OpenAbxLab,
     OpenDebugConsole,
     ToggleLanRemote,
+    ScanLanSpeakers,
+    ToggleTxLinkReceiver,
+    OpenNetworkSources,
+    OpenConverter,
 }
 
 pub struct PaletteEntry {
@@ -7485,6 +8115,621 @@ pub fn show_abx_lab_modal(
                         );
                     }
                 });
+        },
+    );
+
+    state.open = is_open;
+    action
+}
+
+// ============================================================================
+// Internet Radio (Lossless FLAC / Icecast) & Subsonic / Navidrome Sources Modal
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkSourcesTab {
+    #[default]
+    InternetRadio,
+    Subsonic,
+}
+
+#[derive(Default)]
+pub struct NetworkSourcesModalState {
+    pub open: bool,
+    pub tab: NetworkSourcesTab,
+    pub custom_name: String,
+    pub custom_url: String,
+    pub subsonic_query: String,
+    pub subsonic_status: Option<String>,
+    pub subsonic_busy: bool,
+    pub subsonic_albums: Vec<crate::stream_source::SubsonicAlbum>,
+    pub subsonic_tracks: Vec<crate::stream_source::SubsonicTrack>,
+}
+
+pub enum NetworkSourcesAction {
+    None,
+    PlayStream {
+        url: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: Option<f64>,
+    },
+    SaveRadioStation(crate::stream_source::RadioStation),
+    RemoveRadioStation(usize),
+    ImportRadioPlaylist,
+    SubsonicPing,
+    SubsonicLoadRecent,
+    SubsonicOpenAlbum(String),
+    SubsonicSearch(String),
+}
+
+pub fn show_network_sources_modal(
+    context: &egui::Context,
+    state: &mut NetworkSourcesModalState,
+    saved_stations: &[crate::stream_source::RadioStation],
+    subsonic_cfg: &mut crate::stream_source::SubsonicConfig,
+    palette: &Palette,
+) -> NetworkSourcesAction {
+    if !state.open {
+        return NetworkSourcesAction::None;
+    }
+    let mut action = NetworkSourcesAction::None;
+    let mut is_open = state.open;
+
+    themed_modal_window(
+        context,
+        "network_sources_modal",
+        "Internet Radio & Network Libraries",
+        Icon::Device,
+        Some("FLAC Radio · Subsonic / Navidrome"),
+        [720.0, 540.0],
+        Some([560.0, 400.0]),
+        true,
+        &mut is_open,
+        palette,
+        |ui| {
+            ui.horizontal(|ui| {
+                if pill_button(
+                    ui,
+                    "Audiophile Internet Radio",
+                    Some(Icon::Play),
+                    if state.tab == NetworkSourcesTab::InternetRadio {
+                        PillStyle::Active
+                    } else {
+                        PillStyle::Secondary
+                    },
+                    palette,
+                )
+                .clicked()
+                {
+                    state.tab = NetworkSourcesTab::InternetRadio;
+                }
+                if pill_button(
+                    ui,
+                    "Subsonic / Navidrome NAS",
+                    Some(Icon::Library),
+                    if state.tab == NetworkSourcesTab::Subsonic {
+                        PillStyle::Active
+                    } else {
+                        PillStyle::Secondary
+                    },
+                    palette,
+                )
+                .clicked()
+                {
+                    state.tab = NetworkSourcesTab::Subsonic;
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            match state.tab {
+                NetworkSourcesTab::InternetRadio => {
+                    ui.label(
+                        RichText::new("PLAY OR SAVE CUSTOM HTTP / HTTPS STREAM URL")
+                            .size(9.5)
+                            .strong()
+                            .color(palette.faint),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.custom_name)
+                                .hint_text("Station Name")
+                                .desired_width(150.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.custom_url)
+                                .hint_text("https://stream.radioparadise.com/flac")
+                                .desired_width(275.0),
+                        );
+                        if pill_button(ui, "Play URL", Some(Icon::Play), PillStyle::Active, palette)
+                            .clicked()
+                            && !state.custom_url.trim().is_empty()
+                        {
+                            let title = if state.custom_name.trim().is_empty() {
+                                "Internet Radio Stream".into()
+                            } else {
+                                state.custom_name.trim().to_string()
+                            };
+                            action = NetworkSourcesAction::PlayStream {
+                                url: state.custom_url.trim().to_string(),
+                                title,
+                                artist: "Live Stream".into(),
+                                album: "Internet Radio".into(),
+                                duration: None,
+                            };
+                        }
+                        if pill_button(ui, "+ Save", None, PillStyle::Secondary, palette).clicked()
+                            && !state.custom_url.trim().is_empty()
+                        {
+                            let name = if state.custom_name.trim().is_empty() {
+                                state.custom_url.trim().to_string()
+                            } else {
+                                state.custom_name.trim().to_string()
+                            };
+                            action = NetworkSourcesAction::SaveRadioStation(
+                                crate::stream_source::RadioStation {
+                                    name,
+                                    url: state.custom_url.trim().to_string(),
+                                    genre: "Custom".into(),
+                                    quality: "Stream".into(),
+                                },
+                            );
+                            state.custom_name.clear();
+                            state.custom_url.clear();
+                        }
+                        if pill_button(
+                            ui,
+                            "Import .M3U/.PLS…",
+                            Some(Icon::FolderPlus),
+                            PillStyle::Secondary,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            action = NetworkSourcesAction::ImportRadioPlaylist;
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
+                        if !saved_stations.is_empty() {
+                            ui.label(
+                                RichText::new("MY SAVED STATIONS")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(palette.accent),
+                            );
+                            for (idx, st) in saved_stations.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if pill_button(ui, "Play", Some(Icon::Play), PillStyle::Active, palette)
+                                        .clicked()
+                                    {
+                                        action = NetworkSourcesAction::PlayStream {
+                                            url: st.url.clone(),
+                                            title: st.name.clone(),
+                                            artist: st.genre.clone(),
+                                            album: format!("Internet Radio · {}", st.quality),
+                                            duration: None,
+                                        };
+                                    }
+                                    ui.label(RichText::new(&st.name).strong().color(palette.text));
+                                    ui.label(
+                                        RichText::new(&st.quality)
+                                            .size(10.0)
+                                            .monospace()
+                                            .color(palette.hires_gold),
+                                    );
+                                    if pill_button(ui, "×", None, PillStyle::Secondary, palette)
+                                        .clicked()
+                                    {
+                                        action = NetworkSourcesAction::RemoveRadioStation(idx);
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                        }
+
+                        ui.label(
+                            RichText::new("CURATED AUDIOPHILE LOSSLESS & CLASSICAL RADIO")
+                                .size(9.5)
+                                .strong()
+                                .color(palette.faint),
+                        );
+                        ui.add_space(4.0);
+                        for st in crate::stream_source::builtin_radio_stations() {
+                            Frame::new()
+                                .fill(palette.surface)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(6.0)
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if pill_button(
+                                            ui,
+                                            "Play",
+                                            Some(Icon::Play),
+                                            PillStyle::Active,
+                                            palette,
+                                        )
+                                        .clicked()
+                                        {
+                                            action = NetworkSourcesAction::PlayStream {
+                                                url: st.url.clone(),
+                                                title: st.name.clone(),
+                                                artist: st.genre.clone(),
+                                                album: format!("Internet Radio · {}", st.quality),
+                                                duration: None,
+                                            };
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(&st.name)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(palette.text),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {}",
+                                                    st.genre, st.quality
+                                                ))
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(palette.hires_gold),
+                                            );
+                                        });
+                                    });
+                                });
+                            ui.add_space(3.0);
+                        }
+                    });
+                }
+                NetworkSourcesTab::Subsonic => {
+                    ui.label(
+                        RichText::new("OPENSUBSONIC / NAVIDROME / AIRSONIC / GONIC SERVER")
+                            .size(9.5)
+                            .strong()
+                            .color(palette.faint),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut subsonic_cfg.server_url)
+                                .hint_text("https://music.local:4533")
+                                .desired_width(210.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut subsonic_cfg.username)
+                                .hint_text("Username")
+                                .desired_width(110.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut subsonic_cfg.password)
+                                .password(true)
+                                .hint_text("Password")
+                                .desired_width(110.0),
+                        );
+                        if pill_button(ui, "Test", None, PillStyle::Secondary, palette).clicked() {
+                            action = NetworkSourcesAction::SubsonicPing;
+                        }
+                        if pill_button(
+                            ui,
+                            "Recent Albums",
+                            Some(Icon::Refresh),
+                            PillStyle::Active,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            action = NetworkSourcesAction::SubsonicLoadRecent;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.subsonic_query)
+                                .hint_text("Search remote server tracks…")
+                                .desired_width(260.0),
+                        );
+                        if (pill_button(ui, "Search", Some(Icon::Search), PillStyle::Secondary, palette)
+                            .clicked()
+                            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                            && !state.subsonic_query.trim().is_empty()
+                        {
+                            action = NetworkSourcesAction::SubsonicSearch(
+                                state.subsonic_query.trim().to_string(),
+                            );
+                        }
+                        if state.subsonic_busy {
+                            ui.label(
+                                RichText::new("Loading…")
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(palette.hires_gold),
+                            );
+                        } else if let Some(ref st) = state.subsonic_status {
+                            ui.label(RichText::new(st).size(10.5).color(palette.accent_bright));
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    ScrollArea::vertical().max_height(350.0).show(ui, |ui| {
+                        if !state.subsonic_tracks.is_empty() {
+                            ui.label(
+                                RichText::new(format!("TRACKS ({})", state.subsonic_tracks.len()))
+                                    .size(9.5)
+                                    .strong()
+                                    .color(palette.accent),
+                            );
+                            for t in &state.subsonic_tracks {
+                                ui.horizontal(|ui| {
+                                    if pill_button(ui, "Play", Some(Icon::Play), PillStyle::Active, palette)
+                                        .clicked()
+                                    {
+                                        action = NetworkSourcesAction::PlayStream {
+                                            url: t.stream_url.clone(),
+                                            title: t.title.clone(),
+                                            artist: t.artist.clone(),
+                                            album: t.album.clone(),
+                                            duration: t.duration_secs,
+                                        };
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{} — {}", t.title, t.artist))
+                                            .size(11.5)
+                                            .color(palette.text),
+                                    );
+                                    let fmt_s = match t.bit_rate {
+                                        Some(br) => format!("{} · {br}k", t.suffix),
+                                        None => t.suffix.clone(),
+                                    };
+                                    ui.label(
+                                        RichText::new(fmt_s)
+                                            .size(10.0)
+                                            .monospace()
+                                            .color(palette.hires_gold),
+                                    );
+                                });
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        if !state.subsonic_albums.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "RECENT ALBUMS ({})",
+                                    state.subsonic_albums.len()
+                                ))
+                                .size(9.5)
+                                .strong()
+                                .color(palette.faint),
+                            );
+                            for alb in &state.subsonic_albums {
+                                ui.horizontal(|ui| {
+                                    if pill_button(
+                                        ui,
+                                        "Open",
+                                        None,
+                                        PillStyle::Secondary,
+                                        palette,
+                                    )
+                                    .clicked()
+                                    {
+                                        action =
+                                            NetworkSourcesAction::SubsonicOpenAlbum(alb.id.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} — {} ({} tracks)",
+                                            alb.name, alb.artist, alb.song_count
+                                        ))
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                    );
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+        },
+    );
+
+    state.open = is_open;
+    action
+}
+
+// ============================================================================
+// Batch Audio Converter & CUE Album Splitter Modal
+// ============================================================================
+
+pub struct ConverterModalState {
+    pub open: bool,
+    pub items: Vec<crate::converter::ConvertJobItem>,
+    pub format: crate::converter::ConvertFormat,
+    pub output_dir: String,
+    pub filename_template: String,
+    pub embed_cover: bool,
+    pub running: bool,
+    pub progress: Option<(usize, usize, String)>,
+    pub summary: Option<String>,
+}
+
+impl Default for ConverterModalState {
+    fn default() -> Self {
+        let default_dir = dirs::audio_dir()
+            .or_else(dirs::home_dir)
+            .map(|d| d.join("TxPlayer Converted").to_string_lossy().into_owned())
+            .unwrap_or_else(|| "TxPlayer Converted".into());
+        Self {
+            open: false,
+            items: Vec::new(),
+            format: crate::converter::ConvertFormat::Flac16,
+            output_dir: default_dir,
+            filename_template: "{track} - {title}".into(),
+            embed_cover: true,
+            running: false,
+            progress: None,
+            summary: None,
+        }
+    }
+}
+
+pub enum ConverterAction {
+    None,
+    PickOutputDir,
+    StartConvert,
+}
+
+pub fn show_converter_modal(
+    context: &egui::Context,
+    state: &mut ConverterModalState,
+    palette: &Palette,
+) -> ConverterAction {
+    if !state.open {
+        return ConverterAction::None;
+    }
+    let mut action = ConverterAction::None;
+    let mut is_open = state.open;
+
+    themed_modal_window(
+        context,
+        "batch_converter_modal",
+        "Batch Audio Converter & CUE Splitter",
+        Icon::Settings,
+        Some("Pure-Rust WAV · FFmpeg FLAC/ALAC/Opus/MP3"),
+        [620.0, 460.0],
+        Some([520.0, 380.0]),
+        true,
+        &mut is_open,
+        palette,
+        |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} track(s) queued — split single-file CUE/SACD albums or transcode Hi-Res tracks with full metadata & artwork.",
+                    state.items.len()
+                ))
+                .size(11.0)
+                .color(palette.muted),
+            );
+            ui.add_space(8.0);
+
+            ui.label(
+                RichText::new("OUTPUT FORMAT")
+                    .size(9.5)
+                    .strong()
+                    .color(palette.faint),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for &fmt in crate::converter::ConvertFormat::ALL {
+                    let sel = state.format == fmt;
+                    if pill_button(
+                        ui,
+                        fmt.name(),
+                        None,
+                        if sel {
+                            PillStyle::Active
+                        } else {
+                            PillStyle::Secondary
+                        },
+                        palette,
+                    )
+                    .clicked()
+                    {
+                        state.format = fmt;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Output Folder:")
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.output_dir).desired_width(355.0),
+                );
+                if pill_button(ui, "Browse…", Some(Icon::Folder), PillStyle::Secondary, palette)
+                    .clicked()
+                {
+                    action = ConverterAction::PickOutputDir;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Filename Template:")
+                        .size(11.0)
+                        .color(palette.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.filename_template)
+                        .hint_text("{track} - {title}")
+                        .desired_width(210.0),
+                );
+                aligned_checkbox_row(ui, &mut state.embed_cover, "Embed cover art", palette);
+            });
+            ui.label(
+                RichText::new("Tokens: {track} {disc} {title} {artist} {album}")
+                    .size(9.5)
+                    .monospace()
+                    .color(palette.faint),
+            );
+            ui.add_space(8.0);
+
+            ScrollArea::vertical().max_height(135.0).show(ui, |ui| {
+                for (i, item) in state.items.iter().take(60).enumerate() {
+                    let preview = crate::converter::format_output_filename(
+                        &state.filename_template,
+                        item,
+                        state.format.extension(),
+                    );
+                    ui.label(
+                        RichText::new(format!("{}. {}  →  {}", i + 1, item.title, preview))
+                            .size(10.5)
+                            .color(palette.text_secondary),
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+            if let Some((done, total, ref cur)) = state.progress {
+                let frac = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("Converting {done}/{total}: {cur}"))
+                        .fill(palette.accent),
+                );
+            } else if let Some(ref sum) = state.summary {
+                ui.label(RichText::new(sum).size(11.0).color(palette.hires_gold));
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if !state.running
+                    && !state.items.is_empty()
+                    && pill_button(
+                        ui,
+                        &format!("Convert {} Track(s)", state.items.len()),
+                        Some(Icon::Play),
+                        PillStyle::Active,
+                        palette,
+                    )
+                    .clicked()
+                {
+                    action = ConverterAction::StartConvert;
+                }
+            });
         },
     );
 

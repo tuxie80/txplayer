@@ -1,4 +1,4 @@
-# TxPlayer — Complete User Guide & Technical Reference (`v1.11.0`)
+# TxPlayer — Complete User Guide & Technical Reference (`v1.13.0`)
 
 **TxPlayer** is a native Rust cross-platform (`macOS`, `Windows`, `Linux`) audiophile music player, real-time acoustic & 88-key concert piano visualizer, and relational master music library database. Zero Electron, zero WebView, zero cloud accounts, zero subscriptions — everything stays fast, local, and under your control.
 
@@ -36,12 +36,21 @@ Click the live telemetry pill on the right side of the transport bar to open the
 ### Bit-Perfect & Exclusive DAC Modes
 In **Settings → Audio & DSP**:
 - **Bit-Perfect Mode:** Hard-bypasses all EQ, PEQ, Convolution, Crossfeed, Mastering Console, and Dither stages so PCM reaches the hardware unaltered.
-- **Exclusive DAC Access:** Acquires CoreAudio Hog Mode & native hardware sample-rate switching on macOS (or Exclusive stream access where supported) so OS mixers never resample your audio.
+- **Exclusive DAC Access:** Acquires **macOS CoreAudio Hog Mode** + native hardware sample-rate switching, **Windows WASAPI Exclusive Mode** (`AUDCLNT_SHAREMODE_EXCLUSIVE`, event-driven 32i/32f/24i/16i format negotiation with automatic buffer-alignment retry), or **Linux PipeWire hardware clock forcing** (`pw-metadata clock.force-rate` with RAII restore) so OS mixers never resample your audio.
 - **Direct 0.0 dBFS Volume Lock:** Locks digital software volume to unity gain (`1.0`) when controlling volume downstream on a preamp or DAC.
 - **Native DSD over PCM (DoP v1.1):** Streams 1-bit `DSD64` (`176.4 kHz`) and `DSD128` (`352.8 kHz`) encapsulated in standards-compliant `0x05`/`0xFA` 24-bit `I32` integer frames directly to DoP-compatible DACs. If the hardware doesn't expose `I32` DoP rates, TxPlayer automatically falls back to its pure-Rust 64-bit Blackman-Harris LUT FIR PCM decimator.
 - **Gapless Playback & Crossfade:** Pure sample-accurate gapless album transitions by default (`0.0s`), or optional equal-power crossfade (`0.5s – 6.0s`).
 - **Play from RAM:** Buffers full tracks into memory before playback to eliminate storage I/O jitter.
-- **Per-Device Audio Profiles:** Save independent DSP/Bit-Perfect/Crossfeed configurations per output device. Switching from headphones to a USB DAC automatically restores the matching profile.
+- **Per-Device Audio Profiles:** Save independent DSP/Bit-Perfect/Crossfeed configurations per output device — including discovered LAN speakers. Switching from headphones to a USB DAC or living-room LAN speaker automatically restores the matching profile.
+
+### LAN Speakers, Multi-Room TxLink & Network Streaming Outputs
+Open the **Audio Output Device** popover (speaker icon on the transport bar) or **Settings → Audio & DSP** to hot-switch playback mid-track between local hardware and LAN speakers:
+- **UPnP / DLNA (`[DLNA]`):** Auto-discovered via SSDP multicast. Supports live lossless 16/24-bit WAV streaming (keeping 64-bit DSP, DSD/CUE decoding, and the 88-key Piano active) or **Bit-Perfect Original File Pass-Through** (FLAC/WAV/AIFF/MP3/ALAC with HTTP `Range` seeking), album artwork metadata (`upnp:albumArtURI`), and optional **Hardware Volume Sync** (`RenderingControl`).
+- **Chromecast / Google TV (`[Cast]`):** Auto-discovered via mDNS (`_googlecast._tcp`). Streams live lossless WAV (up to 24-bit/96 kHz) or Bit-Perfect Pass-Through over local HTTP with album art, title/artist/album display, and optional `SET_VOLUME` hardware volume sync.
+- **AirPlay 1 / RAOP (`[AirPlay]`):** Auto-discovered via mDNS (`_raop._tcp`). Streams real-time 16-bit/44.1 kHz verbatim uncompressed ALAC over RTSP/RTP with RTCP clock sync, NTP timing responder, and live DMAP track metadata + JPEG cover push.
+- **TxLink Native LAN Bridge (`[TxLink]` & `[Multi-Room]`):** Streams bit-exact lossless **32-bit float PCM up to 384 kHz** to another PC, Mac, or Raspberry Pi plugged into active monitors or a DAC (e.g., Klipsch R-41PM via USB-B or Optical). Enable the receiver in **Settings → Plugins & Modules** or run headless via CLI (`txplayer --receiver`). Group multiple TxLink rooms with per-room `0–500 ms` delay alignment for synchronized Multi-Room playback.
+- **LAN Browser Audio Sink (`[Web]`):** Enable the local Wi-Fi Web Remote in **Settings → Plugins & Modules** and toggle **Play Audio on This Device** from any phone, tablet, laptop, or TV browser on your LAN.
+- **Multi-NIC / VPN Override & Manual Speakers:** In **Settings → Plugins & Modules**, optionally set **Advertise LAN IP** (useful if VPN/WSL/Docker virtual adapters are present) or add manual TxLink, DLNA XML, Chromecast, or AirPlay endpoints when multicast is blocked.
 
 ---
 
@@ -54,8 +63,9 @@ In **Settings → Audio & DSP**:
 | **Archive Codecs** | **WavPack** (`.wv`), **Monkey's Audio** (`.ape`), **Opus** (`.opus`) | Pure-Rust container & APEv2/OpusTags header probers + seamless streaming decode, seeking, Play-from-RAM & DR/TrueHz analysis |
 | **Lossy & Web** | `MP3`, `AAC` (`.m4a`), `OGG/Vorbis`, `MKV`, `WebM` | Native pure-Rust decoding |
 | **Cue Sheets** | `.cue` (UTF-8, UTF-16, CP1250, Windows-1252, Shift-JIS) | Virtual multi-track slicing, `REM COMPOSER`, `REM DATE`, `REM GENRE`, `PERFORMER`, seamless gapless playback |
-| **SACD Images** | `.iso` (Scarlet Book Master TOC) | Pure-Rust sector-510 `SACDMTOC` metadata inspector in Library Insights |
-| **Playlists** | `.m3u`, `.m3u8`, `.pls` | Full import & export |
+| **SACD Images** | `.iso` (Scarlet Book Master TOC + Stereo Tracks) | Pure-Rust `SACDMTOC`/`TWOCHTOC` direct uncompressed DSD64 playback + on-the-fly cached **DST-compressed** playback via `sacd_extract` |
+| **Network Streams** | HTTP/HTTPS Radio (`FLAC`, `MP3`, `AAC`, `OGG`, `HLS`) & **Subsonic / Navidrome** | Live ICY `StreamTitle` parsing, 10 curated audiophile radio stations, `.m3u/.m3u8/.pls` stream URL import, OpenSubsonic REST raw lossless streaming |
+| **Playlists** | `.m3u`, `.m3u8`, `.pls` | Full import & export (local files + radio stream URLs) |
 
 ---
 
@@ -85,6 +95,7 @@ Every DSP processor runs in **64-bit floating-point (`f64`)** directly inside th
   - **Mono Fold-Down (`0.5*(L+R)`):** Instant phase cancellation and mix-balance check.
   - **Ø Polarity Invert:** 180° absolute phase inversion.
   - **L ↔ R Swap:** Instant channel swap.
+- **5.1 / 7.1 Surround Downmix:** In **Settings → Audio & DSP**, choose between **ITU-R BS.775-3 Stereo** (precision `-3 dB` center/surround fold-down), **Binaural Headphone** (HRTF-inspired surround-delay + head-shadow acoustic crossfeed), or **Direct Pass-Through**, with toggleable **LFE Mix-In** (`+0 dB` / off).
 - **Output Dither:** `Off`, `TPDF 16-bit`, `TPDF 24-bit`, and `2nd-Order Noise-Shaped` dither.
 - **Soft-Knee Limiter & Preamp:** Transparent `-0.7 dBFS` peak protection.
 - **Instant DSP A/B Comparison (`D`):** Press `D` anytime to flip between active DSP (`A`) and bit-identical bypass (`B`).
@@ -186,6 +197,9 @@ Located right inside the Tag Editor (**BATCH TRANSFORMS** bar) and executed off-
 - **Per-Track Timestamp Bookmarks (`⌘B` / `Ctrl+B`):** Drop persistent timestamp bookmarks for long symphonies, operas, or live concerts; jump back to any bookmark from the Signal Path popover.
 - **Sleep Timer:** Set `15m`, `30m`, `60m`, or `End of Track` via Signal Path popover or `⌘K` — gently fades volume out over 5 seconds before pausing.
 - **100% Local "Similar Radio":** Right-click any track → **Start Local Radio (Similar Tracks)** (or `⌘K`) to generate a 40-track offline queue ranked by Composer, Genre, Artist, shared `#Custom Tags`, Record Label, Decade, Hi-Res Tier, and Rating with same-album diversity scoring.
+- **Lossless Internet Radio & Subsonic / Navidrome NAS:** Open **Internet Radio & Subsonic / Navidrome** from the sidebar or `⌘K` to tune into 10 curated audiophile FLAC/Hi-Res/Classical/Jazz streams (Radio Paradise FLAC, JB Radio-2, SuperStereo, France Musique, Swiss Jazz, SomaFM, and more), save custom URLs or import `.m3u/.pls` radio playlists, or connect to your self-hosted **Subsonic / OpenSubsonic / Navidrome** server (`Newest`, `Recent`, `Random`, `Search`, lossless `format=raw`).
+- **Batch Audio Converter & CUE / Album Splitter:** Right-click any track, multi-selection, album, or `.cue` disc image → **Convert / Split Audio…** (or `⌘K`) to transcode or split into individual tagged files (**Pure-Rust 16/24-bit WAV** with zero dependencies, plus **`ffmpeg` FLAC / ALAC / Opus / AAC / MP3** with metadata & cover art embedding).
+- **Opt-In ListenBrainz & Last.fm Scrobbling:** Disabled by default for 100% privacy. Enable in **Settings → Plugins & Modules** to send non-blocking background Now Playing & Scrobble events (`50%` or `4 min` played) to **ListenBrainz** (token) and/or **Last.fm** (API key, shared secret, session key).
 
 ---
 
@@ -265,6 +279,9 @@ txplayer [AUDIO_FILES_OR_FOLDERS...]
   --open-settings <tab>   # appearance | visualizer | audio | plugins | library
   --compact | --full      # Force Compact Mini-Player or Full window layout
   --demo-piano            # Launch with frozen Chopin Cm9 piano voicing demo
+
+# Headless TxLink LAN Audio Receiver (PC / Mac / Raspberry Pi speaker bridge)
+txplayer --receiver [--name "Klipsch R-41PM"] [--port 7880] [--device "<Output Name>"] [--exclusive]
 ```
 
 ---
@@ -277,7 +294,8 @@ txplayer [AUDIO_FILES_OR_FOLDERS...]
   - **Windows:** `%APPDATA%\txplayer\`
 - **Rolling Safety Backup:** Every save rotates the previous database cleanly into `libraries.json.bak`.
 - **Optional External Tools** (checked live in **Settings → Plugins → Tool Health**):
-  - `ffmpeg` — Required only for lossless tag writing to audio files and streaming playback of archive codecs (`.wv`, `.ape`, `.opus`). Core PCM/FLAC/ALAC/WAV/AIFF/DSD/MP3/AAC/OGG playback and all DSP/DR/TrueHz/ReplayGain analysis are 100% pure Rust with zero external dependencies.
+  - `ffmpeg` — Optional helper for lossless tag writing to audio files, batch FLAC/ALAC/Opus/AAC/MP3 conversion, HLS radio streams, and streaming playback of archive codecs (`.wv`, `.ape`, `.opus`). Core PCM/FLAC/ALAC/WAV/AIFF/DSD/MP3/AAC/OGG playback, pure-Rust WAV conversion, HTTP/ICY radio, and all DSP/DR/TrueHz/ReplayGain analysis are 100% pure Rust with zero external dependencies.
+  - `sacd_extract` — Optional helper for on-the-fly cached decoding of **DST-compressed** Scarlet Book SACD `.iso` images (uncompressed DSD SACD `.iso` plays in 100% pure Rust).
   - `fpcalc` (Chromaprint) — Optional acoustic fingerprinting for AcoustID tag lookup.
   - `curl` — Used for online MusicBrainz/iTunes metadata & cover art lookup.
 - **macOS Gatekeeper (Manual `.dmg` Download):** Ad-hoc signed builds may show an unidentified-developer prompt on first launch. Drag `TxPlayer.app` to `/Applications`, then right-click → **Open**, or run `xattr -cr /Applications/TxPlayer.app`.

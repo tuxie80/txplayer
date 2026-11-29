@@ -17,8 +17,15 @@ use crate::audio::{
     AudioEvent, AudioHandle, PlaybackSpec, VisualTap, compute_waveform, default_output_device_name,
     list_output_devices,
 };
+use crate::converter::{
+    ConvertConfig, ConvertEvent, ConvertJobItem, spawn_batch_convert,
+};
 use crate::icons::{self, Icon};
 use crate::ipc::SingleInstanceServer;
+use crate::lan_audio::{
+    LanDeviceRegistry, LanRuntimeConfig, LiveAudioHub, LiveMetaHub, TxLinkReceiverServer,
+    WEB_SINK_DEVICE_ID, display_name_for_device_id, set_lan_runtime_config,
+};
 use crate::library::{
     LibraryStore, ScanEvent, collect_supported_files, cover_directory, data_directory,
     reorder_vec_indices, scan,
@@ -37,12 +44,19 @@ use crate::modals::{
 use crate::platform::{
     FILE_MANAGER_NAME, MOD_SHORT, open_file_with_default_app, reveal_in_file_manager,
 };
-use crate::playlist_io::{export_playlist, import_playlist_paths};
+use crate::playlist_io::{export_playlist, import_playlist_paths, import_playlist_urls};
 use crate::plugins::{
     DeviceProfile, EqPreset, IrPreset, OversamplingMode, PianoEngineId, PluginConfig,
     ReplayGainMode, ResamplerQuality, ToolHealth, parse_autoeq_txt,
 };
-use crate::remote::{LanRemoteServer, RemoteCommand, RemoteSnapshot, RemoteTrackSummary};
+use crate::remote::{
+    LanRemoteServer, RemoteCommand, RemoteOutputOption, RemoteSnapshot, RemoteTrackSummary,
+};
+use crate::scrobble::ScrobbleWorker;
+use crate::stream_source::{
+    SubsonicAlbum, SubsonicTrack, is_stream_url, subsonic_album_tracks, subsonic_ping,
+    subsonic_recent_albums, subsonic_search,
+};
 use crate::theme::{self, Palette, ThemeId};
 use crate::tray::{SystemTrayBridge, TrayCommand};
 use crate::visualizer::{VisualizerMode, VisualizerState};
@@ -173,6 +187,12 @@ enum SleepTimerState {
     Off,
     AfterCurrentTrack,
     AtInstant(Instant),
+}
+
+enum SubsonicBgEvent {
+    Ping(Result<String, String>),
+    RecentAlbums(Result<Vec<SubsonicAlbum>, String>),
+    Tracks(Result<Vec<SubsonicTrack>, String>),
 }
 
 enum RgScanEvent {
@@ -455,6 +475,8 @@ enum DialogEvent {
     Files(Vec<PathBuf>),
     Folders(Vec<PathBuf>),
     ImportPlaylist(Option<PathBuf>),
+    ImportRadioPlaylist(Option<PathBuf>),
+    PickConvertDir(Option<PathBuf>),
     ExportPlaylist {
         path: Option<PathBuf>,
         track_ids: Vec<u64>,
@@ -788,6 +810,15 @@ pub struct TxPlayerApp {
     abx_lab: AbxLabState,
     lan_remote: LanRemoteServer,
     lan_remote_last_sync: Instant,
+    txlink_receiver: TxLinkReceiverServer,
+    manual_lan_name: String,
+    manual_lan_addr: String,
+    scrobbler: ScrobbleWorker,
+    scrobbled_track_id: Option<u64>,
+    network_sources: modals::NetworkSourcesModalState,
+    converter: modals::ConverterModalState,
+    convert_rx: Option<crossbeam_channel::Receiver<ConvertEvent>>,
+    subsonic_rx: Option<crossbeam_channel::Receiver<SubsonicBgEvent>>,
     editing_album_note: Option<(String, String, String)>,
     rename_playlist_modal: Option<(u64, String)>,
     inspect_track_id: Option<u64>,
@@ -1064,6 +1095,15 @@ impl TxPlayerApp {
             abx_lab: AbxLabState::default(),
             lan_remote: LanRemoteServer::new(),
             lan_remote_last_sync: Instant::now(),
+            txlink_receiver: TxLinkReceiverServer::new(),
+            manual_lan_name: String::new(),
+            manual_lan_addr: String::new(),
+            scrobbler: ScrobbleWorker::spawn(crate::scrobble::ScrobbleConfig::default()),
+            scrobbled_track_id: None,
+            network_sources: modals::NetworkSourcesModalState::default(),
+            converter: modals::ConverterModalState::default(),
+            convert_rx: None,
+            subsonic_rx: None,
             editing_album_note: None,
             rename_playlist_modal: None,
             inspect_track_id: None,
@@ -1165,8 +1205,23 @@ impl TxPlayerApp {
                 app.abx_lab.track_b_id = Some(b);
             }
         }
-        if app.plugins.lan_remote_enabled && !arguments.iter().any(|a| a == "--screenshot") {
+        app.sync_lan_runtime_config();
+        app.scrobbler.update_config(app.plugins.scrobble.clone());
+        LanDeviceRegistry::global().load_manual_devices(app.plugins.manual_lan_devices.clone());
+        let is_screenshot = arguments.iter().any(|a| a == "--screenshot");
+        if app.plugins.lan_remote_enabled && !is_screenshot {
             app.lan_remote.start(app.plugins.lan_remote_port);
+        }
+        if app.plugins.txlink_receiver_enabled && !is_screenshot {
+            app.txlink_receiver.start(
+                app.plugins.txlink_receiver_name.clone(),
+                app.plugins.txlink_receiver_port,
+                app.plugins.txlink_receiver_device.clone(),
+                app.plugins.txlink_receiver_exclusive,
+            );
+        }
+        if !is_screenshot {
+            LanDeviceRegistry::global().refresh_async();
         }
         if let Some(index) = arguments.iter().position(|a| a == "--screenshot")
             && let Some(path) = arguments.get(index + 1)
@@ -1291,7 +1346,12 @@ impl TxPlayerApp {
                 }
             } else if ext == "iso" {
                 match crate::dsd::probe_sacd_iso(&p) {
-                    Ok(info) if !info.tracks.is_empty() && !info.is_dst_compressed => {
+                    Ok(info) if !info.tracks.is_empty() => {
+                        let codec_label = if info.is_dst_compressed {
+                            "SACD DST"
+                        } else {
+                            "DSD64"
+                        };
                         let title = if info.album_title.is_empty() {
                             p.file_name()
                                 .and_then(|s| s.to_str())
@@ -1326,7 +1386,7 @@ impl TxPlayerApp {
                                 bit_depth: Some(1),
                                 channels: Some(2),
                                 nominal_bitrate: None,
-                                codec: "DSD64".into(),
+                                codec: codec_label.into(),
                                 cover_path: None,
                                 cue_start: Some(start),
                                 cue_end: Some(end),
@@ -2776,10 +2836,23 @@ impl TxPlayerApp {
         (linear, Some(applied_db))
     }
 
+    fn sync_lan_runtime_config(&self) {
+        set_lan_runtime_config(LanRuntimeConfig {
+            advertise_ip: self.plugins.lan_advertise_ip.clone(),
+            hardware_volume: self.plugins.lan_hardware_volume,
+            bit_perfect_passthrough: self.plugins.lan_bit_perfect_passthrough,
+            multiroom_members: self.plugins.multiroom_members.clone(),
+        });
+    }
+
     fn build_spec(&self, track: &Track, start_offset: f64, start_paused: bool) -> PlaybackSpec {
         let (rg_gain_linear, rg_gain_db) = self.compute_rg_for_track(track);
         PlaybackSpec {
             path: track.path.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            cover_path: track.cover_path.clone(),
             cue_start: track.cue_start.unwrap_or(0.0),
             cue_end: track.cue_end,
             start_offset,
@@ -3534,6 +3607,15 @@ impl TxPlayerApp {
                         }
                     }
                     if let Some(t) = self.current_track().cloned() {
+                        self.scrobbled_track_id = None;
+                        if !is_stream_url(&t.path) {
+                            self.scrobbler.notify_now_playing(
+                                t.title.clone(),
+                                t.artist.clone(),
+                                t.album.clone(),
+                                Some(self.duration),
+                            );
+                        }
                         self.media_bridge.sync_metadata(
                             t.id,
                             &t.title,
@@ -3598,6 +3680,15 @@ impl TxPlayerApp {
                         self.duration = t.duration.unwrap_or(0.0);
                     }
                     if let Some(t) = self.current_track().cloned() {
+                        self.scrobbled_track_id = None;
+                        if !is_stream_url(&t.path) {
+                            self.scrobbler.notify_now_playing(
+                                t.title.clone(),
+                                t.artist.clone(),
+                                t.album.clone(),
+                                Some(self.duration),
+                            );
+                        }
                         self.request_waveform(&t);
                         self.sync_lyrics_for_current();
                         self.media_bridge.sync_metadata(
@@ -3641,6 +3732,26 @@ impl TxPlayerApp {
                             self.store.active_mut().increment_play_count(cid);
                             self.mark_library_dirty();
                             self.store.save();
+                        }
+                    }
+                    // Opt-in ListenBrainz / Last.fm scrobble at 50% duration or 4 minutes
+                    if let Some(cid) = self.current_id()
+                        && self.scrobbled_track_id != Some(cid)
+                        && self.playing
+                        && self.duration >= 30.0
+                    {
+                        let scrobble_at = (self.duration * 0.5).clamp(15.0, 240.0);
+                        if position >= scrobble_at
+                            && let Some(t) = self.current_track().cloned()
+                            && !is_stream_url(&t.path)
+                        {
+                            self.scrobbled_track_id = Some(cid);
+                            self.scrobbler.notify_scrobble(
+                                t.title,
+                                t.artist,
+                                t.album,
+                                Some(self.duration),
+                            );
                         }
                     }
                 }
@@ -3692,6 +3803,47 @@ impl TxPlayerApp {
                         self.mark_library_dirty();
                         self.store.save();
                         self.start_scan(paths);
+                    }
+                }
+                DialogEvent::ImportRadioPlaylist(maybe_path) => {
+                    if let Some(path) = maybe_path {
+                        match import_playlist_urls(&path) {
+                            Ok(urls) if !urls.is_empty() => {
+                                let base_name = path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Radio Station")
+                                    .to_string();
+                                for (i, url) in urls.iter().enumerate() {
+                                    let name = if urls.len() == 1 {
+                                        base_name.clone()
+                                    } else {
+                                        format!("{base_name} #{}", i + 1)
+                                    };
+                                    self.plugins.saved_radio_stations.push(
+                                        crate::stream_source::RadioStation {
+                                            name,
+                                            url: url.clone(),
+                                            genre: "Imported".into(),
+                                            quality: "Stream".into(),
+                                        },
+                                    );
+                                }
+                                self.set_status(format!(
+                                    "Imported {} Internet Radio stream URL(s)",
+                                    urls.len()
+                                ));
+                            }
+                            Ok(_) => self.set_status(
+                                "No http:// or https:// stream URLs found in playlist".into(),
+                            ),
+                            Err(e) => self.set_status(format!("Radio playlist error: {e}")),
+                        }
+                    }
+                }
+                DialogEvent::PickConvertDir(maybe_dir) => {
+                    if let Some(dir) = maybe_dir {
+                        self.converter.output_dir = dir.to_string_lossy().into_owned();
                     }
                 }
                 DialogEvent::ImportPlaylist(maybe_path) => {
@@ -3930,7 +4082,12 @@ impl TxPlayerApp {
                                 } else {
                                     format!(" · {}", info.publisher)
                                 };
-                                if !info.tracks.is_empty() && !info.is_dst_compressed {
+                                if !info.tracks.is_empty() {
+                                    let codec_label = if info.is_dst_compressed {
+                                        "SACD DST"
+                                    } else {
+                                        "DSD64"
+                                    };
                                     let mut cursor_secs = 0.0_f64;
                                     let mut imported = 0usize;
                                     for tr in &info.tracks {
@@ -3958,7 +4115,7 @@ impl TxPlayerApp {
                                             sample_rate: Some(2_822_400),
                                             bit_depth: Some(1),
                                             channels: Some(2),
-                                            codec: "DSD64".into(),
+                                            codec: codec_label.into(),
                                             nominal_bitrate: Some(5645),
                                             cover_path: None,
                                             cue_start: Some(start),
@@ -4175,6 +4332,88 @@ impl TxPlayerApp {
             }
         }
 
+        // Drain background batch converter events
+        let mut convert_status_msg: Option<String> = None;
+        if let Some(ref rx) = self.convert_rx {
+            let mut finished = false;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    ConvertEvent::Progress {
+                        done,
+                        total,
+                        current,
+                    } => {
+                        self.converter.progress = Some((done, total, current));
+                    }
+                    ConvertEvent::Finished {
+                        succeeded,
+                        failed,
+                        output_dir,
+                        errors,
+                    } => {
+                        self.converter.running = false;
+                        self.converter.progress = None;
+                        let summary = if failed == 0 {
+                            format!(
+                                "Converted {succeeded} track(s) cleanly to {}",
+                                output_dir.display()
+                            )
+                        } else {
+                            format!(
+                                "Converted {succeeded}, failed {failed} ({})",
+                                errors.first().cloned().unwrap_or_default()
+                            )
+                        };
+                        self.converter.summary = Some(summary.clone());
+                        convert_status_msg = Some(summary);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.convert_rx = None;
+            }
+        }
+        if let Some(msg) = convert_status_msg {
+            self.set_status(msg);
+        }
+
+        // Drain background Subsonic / Navidrome responses
+        if let Some(ref rx) = self.subsonic_rx {
+            let mut finished = false;
+            while let Ok(ev) = rx.try_recv() {
+                self.network_sources.subsonic_busy = false;
+                finished = true;
+                match ev {
+                    SubsonicBgEvent::Ping(Ok(msg)) => {
+                        self.network_sources.subsonic_status = Some(msg);
+                    }
+                    SubsonicBgEvent::Ping(Err(e)) => {
+                        self.network_sources.subsonic_status = Some(format!("Error: {e}"));
+                    }
+                    SubsonicBgEvent::RecentAlbums(Ok(albs)) => {
+                        self.network_sources.subsonic_status =
+                            Some(format!("Loaded {} recent album(s)", albs.len()));
+                        self.network_sources.subsonic_albums = albs;
+                    }
+                    SubsonicBgEvent::RecentAlbums(Err(e)) => {
+                        self.network_sources.subsonic_status = Some(format!("Error: {e}"));
+                    }
+                    SubsonicBgEvent::Tracks(Ok(tracks)) => {
+                        self.network_sources.subsonic_status =
+                            Some(format!("Found {} track(s)", tracks.len()));
+                        self.network_sources.subsonic_tracks = tracks;
+                    }
+                    SubsonicBgEvent::Tracks(Err(e)) => {
+                        self.network_sources.subsonic_status = Some(format!("Error: {e}"));
+                    }
+                }
+            }
+            if finished {
+                self.subsonic_rx = None;
+            }
+        }
+
         // Local LAN Mobile Remote Control command drain & snapshot refresh
         while let Ok(rcmd) = self.lan_remote.rx.try_recv() {
             match rcmd {
@@ -4190,6 +4429,26 @@ impl TxPlayerApp {
                 RemoteCommand::PlayTrackId(id) => {
                     let all = self.store.active().tracks.clone();
                     self.play_from_list(id, &all);
+                }
+                RemoteCommand::SelectDevice(dev) => {
+                    self.preferred_device = dev.clone();
+                    let resolved_name = dev
+                        .as_deref()
+                        .map(display_name_for_device_id)
+                        .or_else(default_output_device_name)
+                        .unwrap_or_else(|| "System Default".into());
+                    let applied = self.apply_device_profile_if_saved(&resolved_name);
+                    self.audio.select_device(dev.clone());
+                    if !applied {
+                        self.set_status(match dev {
+                            Some(_) => format!("Switched output to {resolved_name}"),
+                            None => "Switched output to System Default".into(),
+                        });
+                    }
+                }
+                RemoteCommand::RefreshLanDevices => {
+                    self.available_devices = list_output_devices();
+                    LanDeviceRegistry::global().refresh_async();
                 }
             }
         }
@@ -4233,6 +4492,35 @@ impl TxPlayerApp {
                 .take(300)
                 .map(to_summary)
                 .collect();
+            let mut outputs = Vec::new();
+            let def_label = match default_output_device_name() {
+                Some(n) => format!("System Default ({n})"),
+                None => "System Default".into(),
+            };
+            outputs.push(RemoteOutputOption {
+                id: None,
+                label: def_label,
+                active: self.preferred_device.is_none(),
+                is_lan: false,
+            });
+            for dev in &self.available_devices {
+                outputs.push(RemoteOutputOption {
+                    id: Some(dev.clone()),
+                    label: dev.clone(),
+                    active: self.preferred_device.as_deref() == Some(dev.as_str()),
+                    is_lan: false,
+                });
+            }
+            for lan in LanDeviceRegistry::global().list() {
+                outputs.push(RemoteOutputOption {
+                    id: Some(lan.id.clone()),
+                    label: lan.picker_label(),
+                    active: self.preferred_device.as_deref() == Some(lan.id.as_str()),
+                    is_lan: true,
+                });
+            }
+            let web_fmt = LiveAudioHub::web_sink().format();
+            let meta_snap = LiveMetaHub::global().snapshot();
             self.lan_remote.update_snapshot(RemoteSnapshot {
                 playing: self.playing,
                 position: self.position,
@@ -4244,6 +4532,11 @@ impl TxPlayerApp {
                 current,
                 queue,
                 catalog_sample,
+                outputs,
+                web_sink_active: self.preferred_device.as_deref() == Some(WEB_SINK_DEVICE_ID),
+                stream_gen: web_fmt.generation,
+                has_cover: meta_snap.cover_jpeg.is_some(),
+                meta_gen: meta_snap.generation,
             });
         }
     }
@@ -9859,9 +10152,13 @@ impl TxPlayerApp {
                             let active_dev = self
                                 .stream_info
                                 .as_ref()
-                                .map(|s| s.device_name.as_str())
-                                .or(self.preferred_device.as_deref())
-                                .unwrap_or("System Default");
+                                .map(|s| s.device_name.clone())
+                                .or_else(|| {
+                                    self.preferred_device
+                                        .as_deref()
+                                        .map(display_name_for_device_id)
+                                })
+                                .unwrap_or_else(|| "System Default".into());
                             let dev_resp = icons::icon_button(
                                 ui,
                                 Vec2::splat(24.0),
@@ -9874,11 +10171,12 @@ impl TxPlayerApp {
                                 },
                                 p.text,
                                 p.hover,
-                                &format!("Audio Output: {active_dev}\nClick to change device"),
+                                &format!("Audio Output: {active_dev}\nClick to switch local or LAN speaker"),
                             );
                             self.device_btn_rect = Some(dev_resp.rect);
                             if dev_resp.clicked() {
                                 self.available_devices = list_output_devices();
+                                LanDeviceRegistry::global().refresh_async();
                                 self.show_device_picker = !self.show_device_picker;
                                 if self.show_device_picker {
                                     self.show_signal_path = false;
@@ -9918,6 +10216,8 @@ impl TxPlayerApp {
         let p = self.palette;
 
         // 1) Settings Window
+        let txlink_status = self.txlink_receiver.status();
+        let scrobble_status = self.scrobbler.status();
         let settings_actions = modals::show_settings_window(
             context,
             &mut self.show_settings,
@@ -9943,6 +10243,10 @@ impl TxPlayerApp {
             &self.tool_health,
             self.lan_remote.lan_url.as_deref(),
             self.lan_remote.last_error.as_deref(),
+            &txlink_status,
+            &scrobble_status,
+            &mut self.manual_lan_name,
+            &mut self.manual_lan_addr,
         );
         if let Some(tid) = settings_actions.theme_changed {
             self.set_theme(context, tid);
@@ -9953,14 +10257,15 @@ impl TxPlayerApp {
         if let Some(dev) = settings_actions.device_changed {
             self.preferred_device = dev.clone();
             let resolved_name = dev
-                .clone()
+                .as_deref()
+                .map(display_name_for_device_id)
                 .or_else(default_output_device_name)
                 .unwrap_or_else(|| "System Default".into());
             let applied = self.apply_device_profile_if_saved(&resolved_name);
             self.audio.select_device(dev.clone());
             if !applied {
                 self.set_status(match dev {
-                    Some(name) => format!("Switched output to {name}"),
+                    Some(_) => format!("Switched output to {resolved_name}"),
                     None => "Switched output to System Default".into(),
                 });
             }
@@ -9985,12 +10290,106 @@ impl TxPlayerApp {
             if self.plugins.lan_remote_enabled {
                 self.lan_remote.start(self.plugins.lan_remote_port);
                 if let Some(ref url) = self.lan_remote.lan_url {
-                    self.set_status(format!("LAN Remote live at {url}"));
+                    self.set_status(format!("LAN Remote & Web Audio Sink live at {url}"));
                 }
             } else {
                 self.lan_remote.stop();
                 self.set_status("LAN Remote stopped".into());
             }
+        }
+        if settings_actions.scrobble_changed {
+            self.scrobbler.update_config(self.plugins.scrobble.clone());
+        }
+        if settings_actions.lan_config_changed {
+            self.sync_lan_runtime_config();
+            if self.plugins.lan_remote_enabled {
+                self.lan_remote.start(self.plugins.lan_remote_port);
+            }
+            if self.plugins.txlink_receiver_enabled {
+                self.txlink_receiver.start(
+                    self.plugins.txlink_receiver_name.clone(),
+                    self.plugins.txlink_receiver_port,
+                    self.plugins.txlink_receiver_device.clone(),
+                    self.plugins.txlink_receiver_exclusive,
+                );
+            }
+        }
+        if settings_actions.txlink_receiver_changed {
+            if self.plugins.txlink_receiver_enabled {
+                self.txlink_receiver.start(
+                    self.plugins.txlink_receiver_name.clone(),
+                    self.plugins.txlink_receiver_port,
+                    self.plugins.txlink_receiver_device.clone(),
+                    self.plugins.txlink_receiver_exclusive,
+                );
+                let st = self.txlink_receiver.status();
+                if let Some(addr) = st.lan_address {
+                    self.set_status(format!(
+                        "TxLink Receiver '{}' listening on {addr}",
+                        self.plugins.txlink_receiver_name
+                    ));
+                } else if let Some(err) = st.last_error {
+                    self.set_status(err);
+                }
+            } else {
+                self.txlink_receiver.stop();
+                self.set_status("TxLink Receiver stopped".into());
+            }
+        }
+        if let Some((name, addr)) = settings_actions.add_manual_txlink {
+            match LanDeviceRegistry::global().add_manual_txlink(&name, &addr) {
+                Ok(dev) => {
+                    self.plugins.manual_lan_devices = LanDeviceRegistry::global().manual_devices();
+                    self.manual_lan_name.clear();
+                    self.manual_lan_addr.clear();
+                    self.set_status(format!("Added LAN speaker {}", dev.short_display_name()));
+                }
+                Err(e) => self.set_status(format!("Could not add TxLink speaker: {e}")),
+            }
+        }
+        if let Some(url) = settings_actions.add_manual_upnp {
+            match LanDeviceRegistry::global().add_manual_upnp(&url) {
+                Ok(dev) => {
+                    self.plugins.manual_lan_devices = LanDeviceRegistry::global().manual_devices();
+                    self.manual_lan_name.clear();
+                    self.manual_lan_addr.clear();
+                    self.set_status(format!("Added DLNA speaker {}", dev.short_display_name()));
+                }
+                Err(e) => self.set_status(format!("Could not add DLNA speaker: {e}")),
+            }
+        }
+        if let Some((name, addr)) = settings_actions.add_manual_cast {
+            match LanDeviceRegistry::global().add_manual_chromecast(&name, &addr) {
+                Ok(dev) => {
+                    self.plugins.manual_lan_devices = LanDeviceRegistry::global().manual_devices();
+                    self.manual_lan_name.clear();
+                    self.manual_lan_addr.clear();
+                    self.set_status(format!(
+                        "Added Chromecast speaker {}",
+                        dev.short_display_name()
+                    ));
+                }
+                Err(e) => self.set_status(format!("Could not add Chromecast speaker: {e}")),
+            }
+        }
+        if let Some((name, addr)) = settings_actions.add_manual_airplay {
+            match LanDeviceRegistry::global().add_manual_airplay(&name, &addr) {
+                Ok(dev) => {
+                    self.plugins.manual_lan_devices = LanDeviceRegistry::global().manual_devices();
+                    self.manual_lan_name.clear();
+                    self.manual_lan_addr.clear();
+                    self.set_status(format!(
+                        "Added AirPlay speaker {}",
+                        dev.short_display_name()
+                    ));
+                }
+                Err(e) => self.set_status(format!("Could not add AirPlay speaker: {e}")),
+            }
+        }
+        if let Some(id) = settings_actions.remove_manual_lan {
+            LanDeviceRegistry::global().remove_manual(&id);
+            self.plugins.manual_lan_devices = LanDeviceRegistry::global().manual_devices();
+            self.set_status("Removed manual LAN speaker".into());
         }
         if let Some(lin) = settings_actions.linear_vol_changed {
             self.audio.set_linear_volume(lin);
@@ -10503,6 +10902,113 @@ impl TxPlayerApp {
             }
         }
 
+        // 3.5) Internet Radio & Subsonic / Navidrome Network Sources Modal
+        if self.network_sources.open {
+            match modals::show_network_sources_modal(
+                context,
+                &mut self.network_sources,
+                &self.plugins.saved_radio_stations,
+                &mut self.plugins.subsonic,
+                &p,
+            ) {
+                modals::NetworkSourcesAction::None => {}
+                modals::NetworkSourcesAction::PlayStream {
+                    url,
+                    title,
+                    artist,
+                    album,
+                    duration,
+                } => {
+                    self.play_stream_url(url, title, artist, album, duration);
+                }
+                modals::NetworkSourcesAction::SaveRadioStation(st) => {
+                    self.set_status(format!("Saved Internet Radio station '{}'", st.name));
+                    self.plugins.saved_radio_stations.push(st);
+                }
+                modals::NetworkSourcesAction::RemoveRadioStation(idx) => {
+                    if idx < self.plugins.saved_radio_stations.len() {
+                        self.plugins.saved_radio_stations.remove(idx);
+                    }
+                }
+                modals::NetworkSourcesAction::ImportRadioPlaylist => {
+                    let tx = self.dialog_sender.clone();
+                    thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .add_filter("Radio Playlists", &["m3u", "m3u8", "pls"])
+                            .pick_file();
+                        let _ = tx.send(DialogEvent::ImportRadioPlaylist(picked));
+                    });
+                }
+                modals::NetworkSourcesAction::SubsonicPing => {
+                    let cfg = self.plugins.subsonic.clone();
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    self.subsonic_rx = Some(rx);
+                    self.network_sources.subsonic_busy = true;
+                    thread::spawn(move || {
+                        let res = subsonic_ping(&cfg).map_err(|e| e.to_string());
+                        let _ = tx.send(SubsonicBgEvent::Ping(res));
+                    });
+                }
+                modals::NetworkSourcesAction::SubsonicLoadRecent => {
+                    let cfg = self.plugins.subsonic.clone();
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    self.subsonic_rx = Some(rx);
+                    self.network_sources.subsonic_busy = true;
+                    thread::spawn(move || {
+                        let res = subsonic_recent_albums(&cfg).map_err(|e| e.to_string());
+                        let _ = tx.send(SubsonicBgEvent::RecentAlbums(res));
+                    });
+                }
+                modals::NetworkSourcesAction::SubsonicOpenAlbum(alb_id) => {
+                    let cfg = self.plugins.subsonic.clone();
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    self.subsonic_rx = Some(rx);
+                    self.network_sources.subsonic_busy = true;
+                    thread::spawn(move || {
+                        let res = subsonic_album_tracks(&cfg, &alb_id).map_err(|e| e.to_string());
+                        let _ = tx.send(SubsonicBgEvent::Tracks(res));
+                    });
+                }
+                modals::NetworkSourcesAction::SubsonicSearch(q) => {
+                    let cfg = self.plugins.subsonic.clone();
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    self.subsonic_rx = Some(rx);
+                    self.network_sources.subsonic_busy = true;
+                    thread::spawn(move || {
+                        let res = subsonic_search(&cfg, &q).map_err(|e| e.to_string());
+                        let _ = tx.send(SubsonicBgEvent::Tracks(res));
+                    });
+                }
+            }
+        }
+
+        // 3.6) Batch Audio Converter & CUE Album Splitter Modal
+        if self.converter.open {
+            match modals::show_converter_modal(context, &mut self.converter, &p) {
+                modals::ConverterAction::None => {}
+                modals::ConverterAction::PickOutputDir => {
+                    let tx = self.dialog_sender.clone();
+                    thread::spawn(move || {
+                        let picked = rfd::FileDialog::new().pick_folder();
+                        let _ = tx.send(DialogEvent::PickConvertDir(picked));
+                    });
+                }
+                modals::ConverterAction::StartConvert => {
+                    let items = self.converter.items.clone();
+                    let cfg = ConvertConfig {
+                        format: self.converter.format,
+                        output_dir: PathBuf::from(self.converter.output_dir.trim()),
+                        filename_template: self.converter.filename_template.clone(),
+                        embed_cover: self.converter.embed_cover,
+                    };
+                    self.converter.running = true;
+                    self.converter.summary = None;
+                    self.converter.progress = Some((0, items.len(), "Starting…".into()));
+                    self.convert_rx = Some(spawn_batch_convert(items, cfg));
+                }
+            }
+        }
+
         // 4) Manage Music Directories Window
         let folders_with_counts: Vec<(PathBuf, usize)> = self
             .store
@@ -10878,14 +11384,15 @@ impl TxPlayerApp {
         ) {
             self.preferred_device = chosen_device.clone();
             let resolved_name = chosen_device
-                .clone()
+                .as_deref()
+                .map(display_name_for_device_id)
                 .or_else(default_output_device_name)
                 .unwrap_or_else(|| "System Default".into());
             let applied = self.apply_device_profile_if_saved(&resolved_name);
             self.audio.select_device(chosen_device.clone());
             if !applied {
                 self.set_status(match chosen_device {
-                    Some(dev) => format!("Switched output to {dev}"),
+                    Some(_) => format!("Switched output to {resolved_name}"),
                     None => "Switched output to System Default".into(),
                 });
             }
@@ -11519,6 +12026,40 @@ impl TxPlayerApp {
                 .unwrap_or_else(|| format!("100% offline Wi-Fi remote on port {}", self.plugins.lan_remote_port)),
             action: PaletteCommand::ToggleLanRemote,
         });
+        entries.push(PaletteEntry {
+            category: "LAN AUDIO",
+            label: "Scan LAN Speakers (DLNA · Cast · AirPlay · TxLink)".into(),
+            subtitle: "Discover network speakers & bridges on your local network".into(),
+            action: PaletteCommand::ScanLanSpeakers,
+        });
+        let rx_st = self.txlink_receiver.status();
+        entries.push(PaletteEntry {
+            category: "LAN AUDIO",
+            label: if rx_st.running {
+                "Stop TxLink LAN Audio Receiver".into()
+            } else {
+                "Start TxLink LAN Audio Receiver".into()
+            },
+            subtitle: rx_st.lan_address.unwrap_or_else(|| {
+                format!(
+                    "Accept lossless 32-bit PCM up to 384 kHz on port {}",
+                    self.plugins.txlink_receiver_port
+                )
+            }),
+            action: PaletteCommand::ToggleTxLinkReceiver,
+        });
+        entries.push(PaletteEntry {
+            category: "NETWORK",
+            label: "Internet Radio & Subsonic / Navidrome Library…".into(),
+            subtitle: "Stream lossless FLAC radio or browse your home Subsonic/Navidrome NAS".into(),
+            action: PaletteCommand::OpenNetworkSources,
+        });
+        entries.push(PaletteEntry {
+            category: "TOOLS",
+            label: "Batch Audio Converter & CUE Album Splitter…".into(),
+            subtitle: "Split CUE/SACD albums or transcode selected tracks to FLAC, WAV, ALAC, Opus, MP3".into(),
+            action: PaletteCommand::OpenConverter,
+        });
         for &m in VisualizerMode::ALL {
             entries.push(PaletteEntry {
                 category: "VISUAL",
@@ -11779,7 +12320,127 @@ impl TxPlayerApp {
                     self.set_status("LAN Remote stopped".into());
                 }
             }
+            PaletteCommand::ScanLanSpeakers => {
+                self.available_devices = list_output_devices();
+                LanDeviceRegistry::global().refresh_async();
+                self.set_status(
+                    "Scanning LAN for DLNA, Chromecast, AirPlay & TxLink speakers…".into(),
+                );
+            }
+            PaletteCommand::ToggleTxLinkReceiver => {
+                self.plugins.txlink_receiver_enabled = !self.plugins.txlink_receiver_enabled;
+                if self.plugins.txlink_receiver_enabled {
+                    self.txlink_receiver.start(
+                        self.plugins.txlink_receiver_name.clone(),
+                        self.plugins.txlink_receiver_port,
+                        self.plugins.txlink_receiver_device.clone(),
+                        self.plugins.txlink_receiver_exclusive,
+                    );
+                    let st = self.txlink_receiver.status();
+                    if let Some(addr) = st.lan_address {
+                        self.set_status(format!(
+                            "TxLink Receiver '{}' live on {addr}",
+                            self.plugins.txlink_receiver_name
+                        ));
+                    } else if let Some(err) = st.last_error {
+                        self.set_status(err);
+                    }
+                } else {
+                    self.txlink_receiver.stop();
+                    self.set_status("TxLink Receiver stopped".into());
+                }
+            }
+            PaletteCommand::OpenNetworkSources => {
+                self.network_sources.open = true;
+            }
+            PaletteCommand::OpenConverter => {
+                self.open_converter_for_selection();
+            }
         }
+    }
+
+    fn play_stream_url(
+        &mut self,
+        url: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: Option<f64>,
+    ) {
+        let spec = PlaybackSpec {
+            path: PathBuf::from(&url),
+            title: title.clone(),
+            artist: artist.clone(),
+            album: album.clone(),
+            cover_path: None,
+            cue_start: 0.0,
+            cue_end: None,
+            start_offset: 0.0,
+            start_paused: false,
+            rg_gain_linear: 1.0,
+            rg_gain_db: None,
+        };
+        self.clear_ab_loop();
+        self.position = 0.0;
+        self.duration = duration.unwrap_or(0.0);
+        self.bitrate = None;
+        self.variable_bitrate = true;
+        self.audio.play_spec(spec);
+        self.set_status(format!("Streaming: {title} — {artist}"));
+    }
+
+    fn open_converter_for_selection(&mut self) {
+        let mut tracks: Vec<Track> = if !self.selected_tracks.is_empty() {
+            self.selected_tracks
+                .iter()
+                .filter_map(|id| self.track(*id).cloned())
+                .collect()
+        } else if let Some(cur) = self.current_track().cloned() {
+            // If currently playing a track from a CUE/album, queue the whole album for 1-click split/convert
+            let album_tracks: Vec<Track> = self
+                .store
+                .active()
+                .tracks
+                .iter()
+                .filter(|t| t.album == cur.album && !is_stream_url(&t.path))
+                .cloned()
+                .collect();
+            if album_tracks.is_empty() {
+                vec![cur]
+            } else {
+                album_tracks
+            }
+        } else {
+            self.store
+                .active()
+                .tracks
+                .iter()
+                .filter(|t| !is_stream_url(&t.path))
+                .take(30)
+                .cloned()
+                .collect()
+        };
+        tracks.sort_by_key(|t| (t.disc_number.unwrap_or(1), t.track_number.unwrap_or(0)));
+        self.converter.items = tracks
+            .into_iter()
+            .filter(|t| !is_stream_url(&t.path))
+            .map(|t| ConvertJobItem {
+                source_path: t.path,
+                cue_start: t.cue_start.unwrap_or(0.0),
+                cue_end: t.cue_end,
+                title: t.title,
+                artist: t.artist,
+                album: t.album,
+                composer: t.composer.unwrap_or_default(),
+                genre: t.genre.unwrap_or_default(),
+                year: t.year.unwrap_or_default(),
+                track_number: t.track_number,
+                disc_number: t.disc_number,
+                cover_path: t.cover_path,
+            })
+            .collect();
+        self.converter.summary = None;
+        self.converter.open = true;
     }
 
     fn any_modal_open(&self) -> bool {
@@ -11794,6 +12455,8 @@ impl TxPlayerApp {
             || self.show_new_collection_modal
             || self.smart_view_draft.is_some()
             || self.show_library_insights
+            || self.network_sources.open
+            || self.converter.open
             || self.show_db_health
             || self.rename_playlist_modal.is_some()
             || (self.compact_mode && self.show_lyrics)
@@ -12539,9 +13202,13 @@ impl TxPlayerApp {
                         let active_dev = self
                             .stream_info
                             .as_ref()
-                            .map(|s| s.device_name.as_str())
-                            .or(self.preferred_device.as_deref())
-                            .unwrap_or("System Default");
+                            .map(|s| s.device_name.clone())
+                            .or_else(|| {
+                                self.preferred_device
+                                    .as_deref()
+                                    .map(display_name_for_device_id)
+                            })
+                            .unwrap_or_else(|| "System Default".into());
                         let dev_resp = icons::icon_button(
                             ui,
                             Vec2::splat(22.0),
@@ -12554,11 +13221,12 @@ impl TxPlayerApp {
                             },
                             p.text,
                             p.hover,
-                            &format!("Audio Output: {active_dev}\nClick to change"),
+                            &format!("Audio Output: {active_dev}\nClick to switch local or LAN speaker"),
                         );
                         self.device_btn_rect = Some(dev_resp.rect);
                         if dev_resp.clicked() {
                             self.available_devices = list_output_devices();
+                            LanDeviceRegistry::global().refresh_async();
                             self.show_device_picker = !self.show_device_picker;
                             if self.show_device_picker {
                                 self.show_signal_path = false;

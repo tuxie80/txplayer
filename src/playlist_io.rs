@@ -58,6 +58,27 @@ pub fn import_playlist_paths(src: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Extracts `http://` and `https://` Internet Radio stream URLs from an `.m3u`, `.m3u8`, or `.pls` file.
+pub fn import_playlist_urls(src: &Path) -> Result<Vec<String>> {
+    let raw = std::fs::read(src).with_context(|| format!("Reading playlist {}", src.display()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw_entries = if ext == "pls" || text.trim_start().starts_with("[playlist]") {
+        parse_pls_entries(&text)
+    } else {
+        parse_m3u_entries(&text)
+    };
+    Ok(raw_entries
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .collect())
+}
+
 pub fn format_m3u8(tracks: &[&Track]) -> String {
     let mut out = String::from("#EXTM3U\n");
     for t in tracks {

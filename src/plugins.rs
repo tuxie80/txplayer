@@ -713,6 +713,43 @@ pub struct DspConfig {
     /// Runtime playback speed hint synced from transport (used to compensate pitch when `preserve_pitch` is active)
     #[serde(skip, default = "default_one_f32")]
     pub playback_speed_hint: f32,
+    // 5.1 / 7.1 Surround Downmix Engine
+    #[serde(default)]
+    pub surround_downmix: SurroundDownmixMode,
+    #[serde(default = "default_true")]
+    pub surround_lfe_mix: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SurroundDownmixMode {
+    #[default]
+    ItuStereo,
+    BinauralHeadphone,
+    DirectPassThrough,
+}
+
+impl SurroundDownmixMode {
+    pub const ALL: &'static [SurroundDownmixMode] = &[
+        SurroundDownmixMode::ItuStereo,
+        SurroundDownmixMode::BinauralHeadphone,
+        SurroundDownmixMode::DirectPassThrough,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ItuStereo => "ITU-R Stereo (5.1/7.1)",
+            Self::BinauralHeadphone => "Binaural Headphone",
+            Self::DirectPassThrough => "Direct Pass-Through",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::ItuStereo => "ITU-R BS.775 fold-down preserving Center vocals & Surround ambience on 2.0 speakers",
+            Self::BinauralHeadphone => "ITU-R + subtle interaural head-shadow cue for spacious 5.1/7.1 headphone playback",
+            Self::DirectPassThrough => "No downmix — pass discrete multi-channel audio straight to a 5.1/7.1 DAC/AVR",
+        }
+    }
 }
 
 fn default_one_f32() -> f32 {
@@ -851,6 +888,8 @@ impl Default for DspConfig {
             pitch_semitones: 0.0,
             concert_tuning: ConcertTuning::Standard440,
             playback_speed_hint: 1.0,
+            surround_downmix: SurroundDownmixMode::ItuStereo,
+            surround_lfe_mix: true,
         }
     }
 }
@@ -1103,10 +1142,44 @@ pub struct PluginConfig {
     pub lan_remote_enabled: bool,
     #[serde(default = "default_remote_port")]
     pub lan_remote_port: u16,
+    #[serde(default)]
+    pub txlink_receiver_enabled: bool,
+    #[serde(default = "default_txlink_port")]
+    pub txlink_receiver_port: u16,
+    #[serde(default = "default_txlink_name")]
+    pub txlink_receiver_name: String,
+    #[serde(default)]
+    pub txlink_receiver_device: Option<String>,
+    #[serde(default)]
+    pub txlink_receiver_exclusive: bool,
+    #[serde(default)]
+    pub manual_lan_devices: Vec<crate::lan_audio::LanDevice>,
+    #[serde(default)]
+    pub lan_advertise_ip: String,
+    #[serde(default)]
+    pub lan_hardware_volume: bool,
+    #[serde(default = "default_true")]
+    pub lan_bit_perfect_passthrough: bool,
+    #[serde(default)]
+    pub multiroom_members: Vec<crate::lan_audio::MultiRoomMember>,
+    #[serde(default)]
+    pub saved_radio_stations: Vec<crate::stream_source::RadioStation>,
+    #[serde(default)]
+    pub subsonic: crate::stream_source::SubsonicConfig,
+    #[serde(default)]
+    pub scrobble: crate::scrobble::ScrobbleConfig,
 }
 
 fn default_remote_port() -> u16 {
     7878
+}
+
+fn default_txlink_port() -> u16 {
+    crate::lan_audio::TXLINK_DEFAULT_PORT
+}
+
+fn default_txlink_name() -> String {
+    "Klipsch R-41PM (TxLink)".to_string()
 }
 
 impl Default for PluginConfig {
@@ -1119,6 +1192,19 @@ impl Default for PluginConfig {
             bookmarks: BTreeMap::new(),
             lan_remote_enabled: false,
             lan_remote_port: default_remote_port(),
+            txlink_receiver_enabled: false,
+            txlink_receiver_port: default_txlink_port(),
+            txlink_receiver_name: default_txlink_name(),
+            txlink_receiver_device: None,
+            txlink_receiver_exclusive: false,
+            manual_lan_devices: Vec::new(),
+            lan_advertise_ip: String::new(),
+            lan_hardware_volume: false,
+            lan_bit_perfect_passthrough: true,
+            multiroom_members: Vec::new(),
+            saved_radio_stations: Vec::new(),
+            subsonic: crate::stream_source::SubsonicConfig::default(),
+            scrobble: crate::scrobble::ScrobbleConfig::default(),
         }
     }
 }

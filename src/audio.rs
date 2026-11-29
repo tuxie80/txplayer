@@ -26,11 +26,12 @@ use symphonia::core::units::{Time, TimeBase};
 use crate::archive::{ArchivePcmDecoder, is_archive_codec_path};
 use crate::dsd::{
     DsdDopReader, DsdPcmDecoder, RawCdBinDecoder, SacdIsoPcmDecoder, is_dsd_path, is_raw_cd_bin,
-    probe_sacd_iso,
+    open_sacd_dst_pcm_decoder, probe_sacd_iso,
 };
 use crate::dsp::{RealtimeDsp, SharedDspParams};
 use crate::exclusive::ExclusiveDeviceGuard;
-use crate::plugins::{DspConfig, OversamplingMode, ResamplerQuality};
+use crate::plugins::{DspConfig, OversamplingMode, ResamplerQuality, SurroundDownmixMode};
+use crate::stream_source::{HttpStreamDecoder, is_stream_url};
 
 const BUFFER_SECONDS: usize = 3;
 const STATS_WINDOW_SECONDS: f64 = 0.5;
@@ -42,7 +43,7 @@ pub const VISUAL_BUFFER_LEN: usize = 16_384;
 pub struct VisualTap {
     left: Box<[AtomicU32; VISUAL_BUFFER_LEN]>,
     right: Box<[AtomicU32; VISUAL_BUFFER_LEN]>,
-    write_pos: AtomicUsize,
+    pub(crate) write_pos: AtomicUsize,
     sample_rate: AtomicU32,
     peak_left: AtomicU32,
     peak_right: AtomicU32,
@@ -178,14 +179,14 @@ impl VisualTap {
         count
     }
 
-    fn push_callback_frame(&self, write_cursor: &mut usize, l: f32, r: f32) {
+    pub(crate) fn push_callback_frame(&self, write_cursor: &mut usize, l: f32, r: f32) {
         let idx = *write_cursor & (VISUAL_BUFFER_LEN - 1);
         self.left[idx].store(l.to_bits(), Ordering::Relaxed);
         self.right[idx].store(r.to_bits(), Ordering::Relaxed);
         *write_cursor = write_cursor.wrapping_add(1);
     }
 
-    fn commit(
+    pub(crate) fn commit(
         &self,
         write_cursor: usize,
         rms_l: f32,
@@ -222,6 +223,11 @@ impl Default for VisualTap {
 #[derive(Debug, Clone)]
 pub struct PlaybackSpec {
     pub path: PathBuf,
+    /// Track display metadata & optional cover path for LAN speakers / Web Remote.
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_path: Option<PathBuf>,
     /// Virtual track start offset in the underlying file (0.0 for regular files, INDEX 01 for CUE).
     pub cue_start: f64,
     /// Optional virtual track end offset in the underlying file (Some for CUE tracks).
@@ -270,6 +276,10 @@ pub enum AudioCommand {
     },
     SetExclusiveMode(bool),
     SetDsdDop(bool),
+    SetSurroundDownmix {
+        mode: SurroundDownmixMode,
+        lfe: bool,
+    },
     Shutdown,
 }
 
@@ -461,6 +471,10 @@ impl AudioHandle {
             .commands
             .send(AudioCommand::SetExclusiveMode(cfg.exclusive_mode));
         let _ = self.commands.send(AudioCommand::SetDsdDop(cfg.dsd_dop));
+        let _ = self.commands.send(AudioCommand::SetSurroundDownmix {
+            mode: cfg.surround_downmix,
+            lfe: cfg.surround_lfe_mix,
+        });
     }
 
     pub fn visual_tap(&self) -> Arc<VisualTap> {
@@ -675,6 +689,32 @@ fn resolve_output_device(
     Ok((default_dev, default_name, default_id))
 }
 
+enum ResolvedTarget {
+    Local {
+        device: Device,
+        name: String,
+        id: Option<cpal::DeviceId>,
+    },
+    Lan(crate::lan_audio::LanDevice),
+}
+
+fn resolve_playback_target(preferred: Option<&str>) -> Result<ResolvedTarget> {
+    if let Some(wanted) = preferred
+        && crate::lan_audio::is_lan_device_id(wanted)
+    {
+        let dev = crate::lan_audio::LanDeviceRegistry::global()
+            .find_by_id(wanted)
+            .ok_or_else(|| {
+                anyhow!(
+                    "LAN speaker '{wanted}' is not currently reachable — click Refresh LAN Speakers"
+                )
+            })?;
+        return Ok(ResolvedTarget::Lan(dev));
+    }
+    let (device, name, id) = resolve_output_device(preferred)?;
+    Ok(ResolvedTarget::Local { device, name, id })
+}
+
 enum PlaybackExit {
     Ended,
     Stopped,
@@ -695,6 +735,8 @@ struct AudioEnginePrefs {
     resampler_quality: ResamplerQuality,
     exclusive_mode: bool,
     dsd_dop: bool,
+    surround_downmix: SurroundDownmixMode,
+    surround_lfe_mix: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -722,14 +764,15 @@ fn run_audio_thread(
         resampler_quality: ResamplerQuality::LinearPhaseStudio,
         exclusive_mode: false,
         dsd_dop: false,
+        surround_downmix: SurroundDownmixMode::ItuStereo,
+        surround_lfe_mix: true,
     };
     let mut next = commands.recv();
     while let Ok(command) = next {
         match command {
             AudioCommand::Play(spec) => {
-                let device_result = resolve_output_device(prefs.preferred_device.as_deref());
-                let (device, device_name, device_id) = match device_result {
-                    Ok(triple) => triple,
+                let target = match resolve_playback_target(prefs.preferred_device.as_deref()) {
+                    Ok(t) => t,
                     Err(error) => {
                         visual_tap.set_active(false);
                         let _ = events.send(AudioEvent::Error(format!("{error:#}")));
@@ -738,9 +781,7 @@ fn run_audio_thread(
                     }
                 };
                 next = match play_file(
-                    &device,
-                    device_name,
-                    device_id,
+                    &target,
                     spec,
                     &commands,
                     &events,
@@ -813,6 +854,11 @@ fn run_audio_thread(
                 prefs.dsd_dop = dop;
                 next = commands.recv();
             }
+            AudioCommand::SetSurroundDownmix { mode, lfe } => {
+                prefs.surround_downmix = mode;
+                prefs.surround_lfe_mix = lfe;
+                next = commands.recv();
+            }
             AudioCommand::Stop => {
                 visual_tap.set_active(false);
                 let _ = events.send(AudioEvent::Stopped);
@@ -839,6 +885,7 @@ enum DecoderBackend {
     SacdIso(SacdIsoPcmDecoder),
     RawCdBin(RawCdBinDecoder),
     Archive(ArchivePcmDecoder),
+    HttpStream(HttpStreamDecoder),
 }
 
 enum DecodeChunk {
@@ -864,6 +911,27 @@ struct DecoderState {
 
 impl DecoderState {
     fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cue(path, 0.0)
+    }
+
+    fn open_with_cue(path: &Path, cue_start_secs: f64) -> Result<Self> {
+        if is_stream_url(path) {
+            let url = path.to_string_lossy();
+            let dec = HttpStreamDecoder::open(&url)?;
+            let sr = dec.sample_rate;
+            let ch = dec.channels.max(1);
+            let bd = dec.bit_depth;
+            return Ok(Self {
+                backend: DecoderBackend::HttpStream(dec),
+                source_sample_rate: sr,
+                source_channels: ch,
+                bit_depth: bd,
+                duration: None,
+                time_base: Some(TimeBase::new(1, sr)),
+                is_variable_bitrate: true,
+                nominal_kbps: None,
+            });
+        }
         if is_archive_codec_path(path) {
             let dec = ArchivePcmDecoder::open(path)?;
             let sr = dec.info.sample_rate;
@@ -906,9 +974,20 @@ impl DecoderState {
         {
             let info = probe_sacd_iso(path)?;
             if info.is_dst_compressed {
-                return Err(anyhow!(
-                    "SACD ISO uses DST compression — extract stereo tracks to .dsf with sacd_extract for playback"
-                ));
+                let (dec, _) = open_sacd_dst_pcm_decoder(path, cue_start_secs, &info)?;
+                let sr = dec.info.pcm_sample_rate;
+                let ch = dec.info.channels;
+                let dur = dec.info.duration_secs;
+                return Ok(Self {
+                    backend: DecoderBackend::Dsd(dec),
+                    source_sample_rate: sr,
+                    source_channels: ch,
+                    bit_depth: Some(24),
+                    duration: Some(dur),
+                    time_base: Some(TimeBase::new(1, sr)),
+                    is_variable_bitrate: false,
+                    nominal_kbps: Some(5645),
+                });
             }
             let first = info
                 .tracks
@@ -1041,6 +1120,7 @@ impl DecoderState {
             DecoderBackend::SacdIso(dec) => dec.seek(clamped),
             DecoderBackend::RawCdBin(dec) => dec.seek(clamped),
             DecoderBackend::Archive(dec) => dec.seek(clamped),
+            DecoderBackend::HttpStream(_) => Ok(()),
         }
     }
 
@@ -1096,6 +1176,19 @@ impl DecoderState {
                     Ok(DecodeChunk::Eof)
                 } else {
                     let ch = dec.info.channels.max(1) as usize;
+                    Ok(DecodeChunk::Frames {
+                        channels: ch,
+                        packet_bytes: frames * ch * 2,
+                        packet_dur: frames as u64,
+                    })
+                }
+            }
+            DecoderBackend::HttpStream(dec) => {
+                let frames = dec.read_pcm_frames(2048, pcm_out)?;
+                if frames == 0 {
+                    Ok(DecodeChunk::Eof)
+                } else {
+                    let ch = dec.channels.max(1);
                     Ok(DecodeChunk::Frames {
                         channels: ch,
                         packet_bytes: frames * ch * 2,
@@ -1166,16 +1259,45 @@ impl DecoderState {
     }
 }
 
+enum OutputStreamInner {
+    Cpal(Stream),
+    #[cfg(target_os = "windows")]
+    WasapiExclusive(crate::exclusive::wasapi::WasapiExclusiveStream),
+    Lan(crate::lan_audio::LanOutputStream),
+}
+
+impl OutputStreamInner {
+    fn play(&self) -> Result<()> {
+        match self {
+            Self::Cpal(s) => s.play().map_err(Into::into),
+            #[cfg(target_os = "windows")]
+            Self::WasapiExclusive(s) => s.play(),
+            Self::Lan(s) => s.play(),
+        }
+    }
+
+    fn pause(&self) -> Result<()> {
+        match self {
+            Self::Cpal(s) => s.pause().map_err(Into::into),
+            #[cfg(target_os = "windows")]
+            Self::WasapiExclusive(s) => s.pause(),
+            Self::Lan(s) => s.pause(),
+        }
+    }
+}
+
 struct OutputStream {
-    stream: Stream,
+    stream: OutputStreamInner,
     sample_rate: u32,
     channels: usize,
     format_label: String,
     exclusive_active: bool,
     hw_rate_switched: bool,
-    _exclusive_guard: ExclusiveDeviceGuard,
+    is_passthrough: bool,
+    _exclusive_guard: Option<ExclusiveDeviceGuard>,
     played_frames: Arc<AtomicU64>,
     seek_generation: Arc<AtomicU64>,
+    seek_target_secs: Arc<AtomicU64>,
     reopen_needed: Arc<AtomicBool>,
 }
 
@@ -1626,6 +1748,7 @@ impl NextSpecKey {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PreloadedNextTrack {
     Ready {
         spec: PlaybackSpec,
@@ -1768,9 +1891,7 @@ struct PendingGapless {
 
 #[allow(clippy::too_many_arguments)]
 fn play_file(
-    device: &Device,
-    device_name: String,
-    active_device_id: Option<cpal::DeviceId>,
+    target: &ResolvedTarget,
     mut spec: PlaybackSpec,
     commands: &Receiver<AudioCommand>,
     events: &Sender<AudioEvent>,
@@ -1783,8 +1904,14 @@ fn play_file(
     dsp: &Arc<SharedDspParams>,
     prefs: &mut AudioEnginePrefs,
 ) -> Result<PlaybackExit> {
+    let (device_name, active_device_id) = match target {
+        ResolvedTarget::Local { name, id, .. } => (name.clone(), id.clone()),
+        ResolvedTarget::Lan(lan_dev) => (lan_dev.short_display_name(), None),
+    };
+
     // True Native DSD over PCM (DoP v1.1) bit-exact I32 Exclusive DAC path when enabled & supported
-    if prefs.dsd_dop
+    if let ResolvedTarget::Local { device, .. } = target
+        && prefs.dsd_dop
         && prefs.exclusive_mode
         && bit_perfect.load(Ordering::Relaxed)
         && direct_volume_lock.load(Ordering::Relaxed)
@@ -1804,11 +1931,12 @@ fn play_file(
         return Ok(exit);
     }
 
-    let mut initial_decoder = DecoderState::open(&spec.path)?;
+    let mut initial_decoder = DecoderState::open_with_cue(&spec.path, spec.cue_start)?;
     let mut meta = TrackStreamMeta::from_decoder(&initial_decoder);
     let initial_file_pos = spec.file_start_secs();
+    let is_live_stream = is_stream_url(&spec.path);
     let avail_ram = available_system_ram_bytes();
-    let ram_budget = if prefs.ram_playback {
+    let ram_budget = if prefs.ram_playback && !is_live_stream {
         effective_ram_budget_bytes(prefs.ram_max_bytes, avail_ram, false)
     } else {
         0
@@ -1858,21 +1986,92 @@ fn play_file(
     } else {
         prefs.oversampling
     };
-    let (output, mut producer) = create_output_stream(
-        device,
-        &device_name,
-        meta.source_sample_rate,
-        effective_oversampling,
-        prefs.exclusive_mode,
-        volume,
-        rg_gain,
-        linear_volume,
-        bit_perfect,
-        direct_volume_lock,
-        visual_tap,
-        dsp,
-        events,
-    )?;
+    // Publish active track metadata & cover art for LAN speakers (DLNA, Cast, AirPlay) & Web Remote
+    let display_title = if spec.title.is_empty() {
+        spec.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("TxPlayer Stream")
+            .to_string()
+    } else {
+        spec.title.clone()
+    };
+    crate::lan_audio::LiveMetaHub::global().update(
+        display_title,
+        spec.artist.clone(),
+        spec.album.clone(),
+        spec.cover_path.as_deref(),
+    );
+
+    let (output, mut producer) = match target {
+        ResolvedTarget::Local { device, .. } => create_output_stream(
+            device,
+            &device_name,
+            meta.source_sample_rate,
+            effective_oversampling,
+            prefs.exclusive_mode,
+            volume,
+            rg_gain,
+            linear_volume,
+            bit_perfect,
+            direct_volume_lock,
+            visual_tap,
+            dsp,
+            events,
+        )?,
+        ResolvedTarget::Lan(lan_dev) => {
+            let played_frames = Arc::new(AtomicU64::new(0));
+            let seek_generation = Arc::new(AtomicU64::new(0));
+            let seek_target_secs = Arc::new(AtomicU64::new(spec.start_offset.max(0.0).to_bits()));
+            let reopen_needed = Arc::new(AtomicBool::new(false));
+            let passthrough_candidate = if (prefs.speed - 1.0).abs() < 0.001 {
+                crate::lan_audio::passthrough_file_for_spec(
+                    &spec.path,
+                    spec.cue_start,
+                    spec.cue_end,
+                    spec.start_offset,
+                )
+            } else {
+                None
+            };
+            let (lan_stream, prod, rate, ch, fmt_label, is_passthrough) =
+                crate::lan_audio::open_lan_output_stream(
+                    lan_dev,
+                    meta.source_sample_rate,
+                    effective_oversampling,
+                    prefs.exclusive_mode,
+                    passthrough_candidate,
+                    volume,
+                    rg_gain,
+                    linear_volume,
+                    bit_perfect,
+                    direct_volume_lock,
+                    visual_tap,
+                    dsp,
+                    &played_frames,
+                    &seek_generation,
+                    &seek_target_secs,
+                    events,
+                )?;
+            (
+                OutputStream {
+                    stream: OutputStreamInner::Lan(lan_stream),
+                    sample_rate: rate,
+                    channels: ch,
+                    format_label: fmt_label,
+                    exclusive_active: false,
+                    hw_rate_switched: rate == meta.source_sample_rate,
+                    is_passthrough,
+                    _exclusive_guard: None,
+                    played_frames,
+                    seek_generation,
+                    seek_target_secs,
+                    reopen_needed,
+                },
+                prod,
+            )
+        }
+    };
     let output_rate = output.sample_rate;
     let output_format_label = output.format_label.clone();
     let exclusive_active = output.exclusive_active;
@@ -1925,6 +2124,8 @@ fn play_file(
         output.channels,
         prefs.speed,
         prefs.resampler_quality,
+        prefs.surround_downmix,
+        prefs.surround_lfe_mix,
     )?;
     let mut stats = BitrateMonitor::new(meta.time_base, meta.is_variable_bitrate);
     if let Some(nom) = meta.nominal_kbps {
@@ -1968,6 +2169,21 @@ fn play_file(
         {
             let trans = pending_gapless.take().unwrap();
             spec = trans.spec;
+            let gapless_title = if spec.title.is_empty() {
+                spec.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("TxPlayer Stream")
+                    .to_string()
+            } else {
+                spec.title.clone()
+            };
+            crate::lan_audio::LiveMetaHub::global().update(
+                gapless_title,
+                spec.artist.clone(),
+                spec.album.clone(),
+                spec.cover_path.as_deref(),
+            );
             track_origin_frame = trans.boundary_frame;
             track_origin_secs = spec.start_offset.max(0.0);
             rg_gain.store(spec.rg_gain_linear.clamp(0.1, 4.0).to_bits(), Ordering::Relaxed);
@@ -2115,6 +2331,9 @@ fn play_file(
                             track_origin_frame = cur_played;
                             track_origin_secs = clamped_rel;
                             written_frames = cur_played;
+                            output
+                                .seek_target_secs
+                                .store(clamped_rel.to_bits(), Ordering::Release);
                             output.seek_generation.fetch_add(1, Ordering::Release);
                             let _ = events.send(AudioEvent::Position(clamped_rel));
                         }
@@ -2153,6 +2372,8 @@ fn play_file(
                             output.channels,
                             prefs.speed,
                             prefs.resampler_quality,
+                            prefs.surround_downmix,
+                            prefs.surround_lfe_mix,
                         ) {
                             resampler = new_r;
                         }
@@ -2227,6 +2448,11 @@ fn play_file(
                         reopen.start_paused = paused;
                         return Ok(PlaybackExit::ReopenSpec(reopen));
                     }
+                }
+                AudioCommand::SetSurroundDownmix { mode, lfe } => {
+                    prefs.surround_downmix = mode;
+                    prefs.surround_lfe_mix = lfe;
+                    resampler.set_downmix(mode, lfe);
                 }
                 AudioCommand::SelectDevice(name) => {
                     prefs.preferred_device = name;
@@ -2369,7 +2595,11 @@ fn play_file(
         }
         if decoder_finished {
             // Attempt seamless gapless/crossfade splice into the preloaded next track inside the same OutputStream!
-            if (prefs.gapless_enabled || prefs.crossfade_secs > 0.05) && pending_gapless.is_none() {
+            // Skip gapless splice in LAN Bit-Perfect Pass-Through mode so the renderer loads the next original file cleanly.
+            if !output.is_passthrough
+                && (prefs.gapless_enabled || prefs.crossfade_secs > 0.05)
+                && pending_gapless.is_none()
+            {
                 // If background preloader is still finishing file open, give it a brief window before fallback
                 if next_ready.is_none()
                     && let Some(ref job) = next_preload
@@ -2459,6 +2689,8 @@ fn play_file(
                                 output.channels,
                                 prefs.speed,
                                 prefs.resampler_quality,
+                                prefs.surround_downmix,
+                                prefs.surround_lfe_mix,
                             ) {
                                 // Clear prefs.next_spec since we're consuming it now
                                 if prefs.next_spec.as_ref().map(NextSpecKey::from_spec)
@@ -3023,6 +3255,10 @@ fn try_play_dsd_dop(
                     prefs.resampler_quality = quality;
                 }
                 AudioCommand::SetExclusiveMode(true) | AudioCommand::SetDsdDop(true) => {}
+                AudioCommand::SetSurroundDownmix { mode, lfe } => {
+                    prefs.surround_downmix = mode;
+                    prefs.surround_lfe_mix = lfe;
+                }
             }
         }
 
@@ -3082,6 +3318,49 @@ fn create_output_stream(
         .collect();
     let target_rate = choose_target_sample_rate(source_rate, &rate_bounds, oversampling)
         .unwrap_or(source_rate);
+
+    // Windows True WASAPI Exclusive Mode (`AUDCLNT_SHAREMODE_EXCLUSIVE`) with exact hardware sample rate
+    #[cfg(target_os = "windows")]
+    if exclusive_mode {
+        let played_frames = Arc::new(AtomicU64::new(0));
+        let seek_generation = Arc::new(AtomicU64::new(0));
+        let reopen_needed = Arc::new(AtomicBool::new(false));
+        if let Ok((ws, prod, rate, ch, fmt_label)) =
+            crate::exclusive::wasapi::open_wasapi_exclusive_stream(
+                device_name.to_string(),
+                target_rate,
+                volume,
+                rg_gain,
+                linear_volume,
+                bit_perfect,
+                direct_volume_lock,
+                visual_tap,
+                dsp,
+                &played_frames,
+                &seek_generation,
+                &reopen_needed,
+                events,
+            )
+        {
+            return Ok((
+                OutputStream {
+                    stream: OutputStreamInner::WasapiExclusive(ws),
+                    sample_rate: rate,
+                    channels: ch,
+                    format_label: fmt_label,
+                    exclusive_active: true,
+                    hw_rate_switched: true,
+                    is_passthrough: false,
+                    _exclusive_guard: None,
+                    played_frames,
+                    seek_generation,
+                    seek_target_secs: Arc::new(AtomicU64::new(0)),
+                    reopen_needed,
+                },
+                prod,
+            ));
+        }
+    }
 
     // Acquire hardware Exclusive Hog Mode & native hardware DAC sample-rate clock BEFORE opening stream
     let want_hw_clock = exclusive_mode
@@ -3230,15 +3509,17 @@ fn open_with_config(
     let hw_rate_switched = exclusive_guard.status.hw_rate_switched;
     Ok((
         OutputStream {
-            stream,
+            stream: OutputStreamInner::Cpal(stream),
             sample_rate: output_rate,
             channels,
             format_label: format_sample_format_label(output.format),
             exclusive_active,
             hw_rate_switched,
-            _exclusive_guard: exclusive_guard,
+            is_passthrough: false,
+            _exclusive_guard: Some(exclusive_guard),
             played_frames,
             seek_generation,
+            seek_target_secs: Arc::new(AtomicU64::new(0)),
             reopen_needed,
         },
         producer,
@@ -3290,7 +3571,7 @@ impl CpalSample for u8 {
     }
 }
 
-fn volume_to_gain(volume: f32, linear: bool) -> f32 {
+pub(crate) fn volume_to_gain(volume: f32, linear: bool) -> f32 {
     if volume <= 0.0001 {
         0.0
     } else if linear {
@@ -3476,12 +3757,137 @@ fn build_stream<T: CpalSample>(
     Ok(stream)
 }
 
+/// Folds multi-channel audio (`3.0` / `4.0` / `5.0` / `5.1` / `6.1` / `7.1` in standard SMPTE/FLAC order)
+/// down to stereo `(L, R)` using ITU-R BS.775-3 coefficients or Binaural headphone interaural shading.
+pub fn downmix_multichannel_frame(
+    frame: &[f32],
+    mode: SurroundDownmixMode,
+    include_lfe: bool,
+) -> (f32, f32) {
+    const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2; // -3.01 dB
+    let ch = frame.len();
+    if ch == 0 {
+        return (0.0, 0.0);
+    }
+    if ch == 1 {
+        return (frame[0], frame[0]);
+    }
+    if ch == 2 || mode == SurroundDownmixMode::DirectPassThrough {
+        return (frame[0], frame[1]);
+    }
+
+    let fl = frame[0];
+    let fr = frame[1];
+    let (fc, lfe, sl, sr, bl, br) = match ch {
+        3 => (frame[2], 0.0, 0.0, 0.0, 0.0, 0.0), // L, R, C
+        4 => (0.0, 0.0, frame[2], frame[3], 0.0, 0.0), // Quad: L, R, Ls, Rs
+        5 => (frame[2], 0.0, frame[3], frame[4], 0.0, 0.0), // 5.0: L, R, C, Ls, Rs
+        6 => (frame[2], frame[3], frame[4], frame[5], 0.0, 0.0), // 5.1: L, R, C, LFE, Ls, Rs
+        7 => (frame[2], frame[3], frame[5], frame[6], frame[4], frame[4]), // 6.1
+        _ => (frame[2], frame[3], frame[6], frame[7], frame[4], frame[5]), // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
+    };
+
+    let lfe_term = if include_lfe { lfe * 0.5 } else { 0.0 };
+    let (raw_l, raw_r, norm) = match mode {
+        SurroundDownmixMode::ItuStereo => {
+            let l = fl + fc * SQRT_HALF + sl * SQRT_HALF + bl * 0.5 + lfe_term;
+            let r = fr + fc * SQRT_HALF + sr * SQRT_HALF + br * 0.5 + lfe_term;
+            let max_sum = 1.0
+                + if ch >= 3 && ch != 4 { SQRT_HALF } else { 0.0 }
+                + if ch >= 4 { SQRT_HALF } else { 0.0 }
+                + if ch >= 7 { 0.5 } else { 0.0 }
+                + if include_lfe && ch >= 6 { 0.5 } else { 0.0 };
+            (l, r, 1.0 / max_sum.max(1.0))
+        }
+        SurroundDownmixMode::BinauralHeadphone => {
+            // Subtle head-shadow interaural cross-bleed for surround & rear channels
+            let l = fl
+                + fc * SQRT_HALF
+                + sl * 0.72
+                + sr * 0.22
+                + bl * 0.58
+                + br * 0.18
+                + lfe_term;
+            let r = fr
+                + fc * SQRT_HALF
+                + sr * 0.72
+                + sl * 0.22
+                + br * 0.58
+                + bl * 0.18
+                + lfe_term;
+            let max_sum = 1.0
+                + if ch >= 3 && ch != 4 { SQRT_HALF } else { 0.0 }
+                + if ch >= 4 { 0.94 } else { 0.0 }
+                + if ch >= 7 { 0.76 } else { 0.0 }
+                + if include_lfe && ch >= 6 { 0.5 } else { 0.0 };
+            (l, r, 1.0 / max_sum.max(1.0))
+        }
+        SurroundDownmixMode::DirectPassThrough => (fl, fr, 1.0),
+    };
+    ((raw_l * norm).clamp(-1.0, 1.0), (raw_r * norm).clamp(-1.0, 1.0))
+}
+
+/// Decodes a file (or CUE time range) to interleaved `f32` PCM for TxPlayer's pure-Rust Converter & CUE Splitter.
+pub fn decode_range_pcm_f32(
+    path: &Path,
+    cue_start: f64,
+    cue_end: Option<f64>,
+) -> Result<(Vec<f32>, u32, usize)> {
+    let mut dec = DecoderState::open_with_cue(path, cue_start)?;
+    let sr = dec.source_sample_rate;
+    let ch = dec.source_channels.max(1);
+    if cue_start > 0.01 {
+        let _ = dec.seek(cue_start);
+    }
+    let mut out = Vec::new();
+    let mut decode_buf = None;
+    let mut scratch = Vec::with_capacity(8192);
+    let mut errs = 0usize;
+    let mut decoded_frames = (cue_start.max(0.0) * sr as f64).round() as u64;
+    let end_frame = cue_end.map(|e| (e.max(0.0) * sr as f64).round() as u64);
+
+    loop {
+        if let Some(ef) = end_frame
+            && decoded_frames >= ef
+        {
+            break;
+        }
+        match dec.decode_chunk(&mut decode_buf, &mut scratch, &mut errs)? {
+            DecodeChunk::Frames { channels, .. } => {
+                let c = channels.max(1);
+                let mut frames_in = (scratch.len() / c) as u64;
+                if let Some(ef) = end_frame
+                    && decoded_frames + frames_in > ef
+                {
+                    frames_in = ef.saturating_sub(decoded_frames);
+                }
+                let sample_count = (frames_in as usize) * c;
+                if c == ch {
+                    out.extend_from_slice(&scratch[..sample_count]);
+                } else {
+                    for frame in scratch[..sample_count].chunks_exact(c) {
+                        for idx in 0..ch {
+                            out.push(frame.get(idx).copied().unwrap_or(0.0));
+                        }
+                    }
+                }
+                decoded_frames += frames_in;
+            }
+            DecodeChunk::Reset => continue,
+            DecodeChunk::Eof => break,
+        }
+    }
+    Ok((out, sr, ch))
+}
+
 struct StreamResampler {
     channels: usize,
     resampler: Option<SincFixedIn<f32>>,
     pending: Vec<Vec<f32>>,
     ready: VecDeque<Vec<f32>>,
     chunk_size: usize,
+    downmix_mode: SurroundDownmixMode,
+    downmix_lfe: bool,
 }
 
 impl StreamResampler {
@@ -3491,6 +3897,8 @@ impl StreamResampler {
         channels: usize,
         speed: f32,
         quality: ResamplerQuality,
+        downmix_mode: SurroundDownmixMode,
+        downmix_lfe: bool,
     ) -> Result<Self> {
         let channels = channels.max(1);
         let chunk_size = 1024;
@@ -3536,7 +3944,14 @@ impl StreamResampler {
             pending: vec![Vec::with_capacity(chunk_size * 2); channels],
             ready: VecDeque::new(),
             chunk_size,
+            downmix_mode,
+            downmix_lfe,
         })
+    }
+
+    fn set_downmix(&mut self, mode: SurroundDownmixMode, lfe: bool) {
+        self.downmix_mode = mode;
+        self.downmix_lfe = lfe;
     }
 
     fn push_interleaved(&mut self, samples: &[f32], packet_channels: usize) {
@@ -3555,6 +3970,16 @@ impl StreamResampler {
             .chunks(packet_channels)
             .filter(|frame| frame.len() == packet_channels)
         {
+            if packet_channels > 2
+                && self.channels == 2
+                && self.downmix_mode != SurroundDownmixMode::DirectPassThrough
+            {
+                let (l, r) =
+                    downmix_multichannel_frame(frame, self.downmix_mode, self.downmix_lfe);
+                self.pending[0].push(l);
+                self.pending[1].push(r);
+                continue;
+            }
             for target in 0..self.channels {
                 let value = if packet_channels == 1 {
                     frame[0]
@@ -3794,5 +4219,25 @@ mod tests {
             effective_ram_budget_bytes(512 * MB, Some(16 * 1024 * MB as u64), false),
             512 * MB
         );
+    }
+
+    #[test]
+    fn surround_5_1_and_7_1_downmix_preserves_center_and_bounds_peaks() {
+        // 5.1 frame: pure Center vocal only [FL=0, FR=0, FC=1.0, LFE=0, Ls=0, Rs=0]
+        let center_only = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let (l, r) = downmix_multichannel_frame(&center_only, SurroundDownmixMode::ItuStereo, true);
+        assert!((l - r).abs() < 1e-6);
+        assert!(l > 0.2, "center vocal must fold cleanly into both L and R");
+
+        // Full-scale all-channel 7.1 burst must never clip beyond [-1.0, 1.0]
+        let hot_7_1 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let (l7, r7) = downmix_multichannel_frame(&hot_7_1, SurroundDownmixMode::ItuStereo, true);
+        assert!(l7 <= 1.0 && r7 <= 1.0 && l7 > 0.9);
+
+        // Binaural surround-left should produce stronger left than right plus gentle cross-bleed
+        let ls_only = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let (bl, br) =
+            downmix_multichannel_frame(&ls_only, SurroundDownmixMode::BinauralHeadphone, false);
+        assert!(bl > br && br > 0.05);
     }
 }
