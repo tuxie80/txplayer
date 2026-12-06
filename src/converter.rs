@@ -324,7 +324,8 @@ fn run_ffmpeg_convert(
     out_path: &Path,
     cfg: &ConvertConfig,
 ) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg_bin = crate::tagger::find_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     if cue_start > 0.001 {
         cmd.args(["-ss", &format!("{cue_start:.3}")]);

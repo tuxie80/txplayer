@@ -560,12 +560,29 @@ fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     cmd
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Pure-Rust PATH executable search (zero subprocesses spawned, zero flashing console windows!).
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let direct = dir.join(name);
-        if direct.is_file() {
+        if is_executable_file(&direct) {
             return Some(direct);
         }
         #[cfg(target_os = "windows")]
@@ -1152,14 +1169,14 @@ pub fn write_tags_to_file(track: &Track, clear_empty_optionals: bool) -> Result<
     Ok(())
 }
 
-fn find_ffmpeg() -> Option<PathBuf> {
+pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
     for candidate in [
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
         "/usr/bin/ffmpeg",
     ] {
         let p = PathBuf::from(candidate);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }

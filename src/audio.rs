@@ -500,7 +500,29 @@ pub fn list_output_devices() -> Vec<String> {
     let mut names: Vec<String> = devices.map(|d| d.to_string()).collect();
     names.sort();
     names.dedup();
+    #[cfg(target_os = "linux")]
+    {
+        let filtered: Vec<String> = names
+            .iter()
+            .filter(|n| !is_linux_virtual_alsa_plugin(n))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
     names
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_linux_virtual_alsa_plugin(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    lc.starts_with("discard all samples")
+        || lc.starts_with("plugin for channel ")
+        || lc.starts_with("plugin using speex")
+        || lc.starts_with("rate converter plugin")
+        || lc == "open sound system"
+        || lc == "null"
 }
 
 pub fn default_output_device_name() -> Option<String> {
@@ -579,6 +601,7 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Option<Vec<f32>> {
         _ => 1,
     };
 
+    let mut decode_err_streak = 0usize;
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
             continue;
@@ -588,8 +611,13 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Option<Vec<f32>> {
             continue;
         }
         let Ok(audio) = decoder.decode(&packet) else {
+            decode_err_streak += 1;
+            if decode_err_streak >= MAX_PACKET_ERROR_STREAK {
+                break;
+            }
             continue;
         };
+        decode_err_streak = 0;
         let spec = *audio.spec();
         let cap = audio.capacity();
         let samples = match &mut sample_buf {
@@ -617,6 +645,38 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Option<Vec<f32>> {
         let n = (data.len() / 2).max(1) as f32;
         let rms = (sum_sq / n).sqrt();
         raw_peaks.push((rms * 0.7 + peak * 0.3).min(1.0));
+    }
+
+    if raw_peaks.len() < 8
+        && let Ok(mut fallback) = ArchivePcmDecoder::open_pcm_fallback(
+            path,
+            params.sample_rate.unwrap_or(44_100),
+            params.channels.map(|c| c.count() as u16).unwrap_or(2),
+            0.0,
+        )
+    {
+        raw_peaks.clear();
+        let mut scratch = Vec::new();
+        let ch = fallback.info.channels.max(1) as usize;
+        let mut chunk_i = 0usize;
+        while let Ok(frames) = fallback.read_pcm_frames(4096, &mut scratch) {
+            if frames == 0 {
+                break;
+            }
+            chunk_i += 1;
+            if chunk_i.is_multiple_of(2) && total_frames.unwrap_or(0) > 44_100 * 240 {
+                continue;
+            }
+            let mut sum_sq = 0.0_f32;
+            let mut peak = 0.0_f32;
+            for &s in scratch.iter().step_by(ch) {
+                let a = s.abs();
+                sum_sq += a * a;
+                peak = peak.max(a);
+            }
+            let n = (scratch.len() / ch).max(1) as f32;
+            raw_peaks.push(((sum_sq / n).sqrt() * 0.7 + peak * 0.3).min(1.0));
+        }
     }
 
     finish_waveform_bins(&raw_peaks, bins)
@@ -880,6 +940,8 @@ enum DecoderBackend {
         format: Box<dyn FormatReader>,
         decoder: Box<dyn Decoder>,
         track_id: u32,
+        path: PathBuf,
+        decoded_frames: u64,
     },
     Dsd(DsdPcmDecoder),
     SacdIso(SacdIsoPcmDecoder),
@@ -1075,6 +1137,8 @@ impl DecoderState {
                 format,
                 decoder,
                 track_id,
+                path: path.to_path_buf(),
+                decoded_frames: 0,
             },
             source_sample_rate,
             source_channels,
@@ -1093,6 +1157,8 @@ impl DecoderState {
                 format,
                 decoder,
                 track_id,
+                decoded_frames,
+                ..
             } => {
                 let time = Time::new(clamped.trunc() as u64, clamped.fract());
                 if format
@@ -1114,6 +1180,7 @@ impl DecoderState {
                     )?;
                 }
                 decoder.reset();
+                *decoded_frames = (clamped * self.source_sample_rate.max(1) as f64).round() as u64;
                 Ok(())
             }
             DecoderBackend::Dsd(dec) => dec.seek(clamped),
@@ -1200,67 +1267,109 @@ impl DecoderState {
                 format,
                 decoder,
                 track_id,
-            } => loop {
-                let packet = match format.next_packet() {
-                    Ok(packet) => packet,
-                    Err(SymphoniaError::IoError(error))
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        return Ok(DecodeChunk::Eof);
-                    }
-                    Err(SymphoniaError::ResetRequired) => {
-                        decoder.reset();
-                        return Ok(DecodeChunk::Reset);
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if packet.track_id() != *track_id {
-                    continue;
-                }
-                let packet_bytes = packet.buf().len();
-                let packet_dur = packet.dur();
-                match decoder.decode(&packet) {
-                    Ok(audio) => {
-                        *packet_errors = 0;
-                        let spec_audio = *audio.spec();
-                        let channels = spec_audio.channels.count().max(1);
-                        let cap = audio.capacity();
-                        let buf = match decode_buf {
-                            Some((cur_cap, sb)) if *cur_cap >= cap => sb,
-                            slot => {
-                                *slot =
-                                    Some((cap, SampleBuffer::<f32>::new(cap as u64, spec_audio)));
-                                &mut slot.as_mut().unwrap().1
-                            }
-                        };
-                        buf.copy_interleaved_ref(audio);
-                        pcm_out.extend_from_slice(buf.samples());
-                        return Ok(DecodeChunk::Frames {
-                            channels,
-                            packet_bytes,
-                            packet_dur,
-                        });
-                    }
-                    Err(SymphoniaError::DecodeError(_)) => {
-                        *packet_errors += 1;
-                        if *packet_errors >= MAX_PACKET_ERROR_STREAK {
-                            return Err(anyhow!("Repeated decoder errors; playback stopped"));
+                path,
+                decoded_frames,
+            } => {
+                let mut fallback_request: Option<(PathBuf, f64)> = None;
+                let loop_res: Result<DecodeChunk> = loop {
+                    let packet = match format.next_packet() {
+                        Ok(packet) => packet,
+                        Err(SymphoniaError::IoError(error))
+                            if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                        {
+                            break Ok(DecodeChunk::Eof);
                         }
+                        Err(SymphoniaError::ResetRequired) => {
+                            decoder.reset();
+                            break Ok(DecodeChunk::Reset);
+                        }
+                        Err(error) => break Err(error.into()),
+                    };
+                    if packet.track_id() != *track_id {
+                        continue;
                     }
-                    Err(SymphoniaError::IoError(error))
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        return Ok(DecodeChunk::Eof);
+                    let packet_bytes = packet.buf().len();
+                    let packet_dur = packet.dur();
+                    match decoder.decode(&packet) {
+                        Ok(audio) => {
+                            *packet_errors = 0;
+                            let spec_audio = *audio.spec();
+                            let channels = spec_audio.channels.count().max(1);
+                            let frames_in_pkt = audio.frames() as u64;
+                            let cap = audio.capacity();
+                            let buf = match decode_buf {
+                                Some((cur_cap, sb)) if *cur_cap >= cap => sb,
+                                slot => {
+                                    *slot = Some((
+                                        cap,
+                                        SampleBuffer::<f32>::new(cap as u64, spec_audio),
+                                    ));
+                                    &mut slot.as_mut().unwrap().1
+                                }
+                            };
+                            buf.copy_interleaved_ref(audio);
+                            pcm_out.extend_from_slice(buf.samples());
+                            *decoded_frames = decoded_frames.saturating_add(frames_in_pkt);
+                            break Ok(DecodeChunk::Frames {
+                                channels,
+                                packet_bytes,
+                                packet_dur,
+                            });
+                        }
+                        Err(SymphoniaError::DecodeError(msg)) => {
+                            *packet_errors += 1;
+                            if *packet_errors >= MAX_PACKET_ERROR_STREAK {
+                                let resume_secs = *decoded_frames as f64
+                                    / self.source_sample_rate.max(1) as f64;
+                                crate::debug_log::warn(format!(
+                                    "Symphonia decoder error ({msg}); switching to ffmpeg PCM fallback at {resume_secs:.2}s for {}",
+                                    path.display()
+                                ));
+                                fallback_request = Some((path.clone(), resume_secs));
+                                break Ok(DecodeChunk::Reset);
+                            }
+                        }
+                        Err(SymphoniaError::IoError(error))
+                            if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                        {
+                            break Ok(DecodeChunk::Eof);
+                        }
+                        Err(error) => break Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
+                };
+                if let Some((fb_path, resume_secs)) = fallback_request {
+                    let mut fb = ArchivePcmDecoder::open_pcm_fallback(
+                        &fb_path,
+                        self.source_sample_rate,
+                        self.source_channels.max(1) as u16,
+                        resume_secs,
+                    )?;
+                    let frames = fb.read_pcm_frames(2048, pcm_out)?;
+                    let ch = fb.info.channels.max(1) as usize;
+                    self.backend = DecoderBackend::Archive(fb);
+                    *packet_errors = 0;
+                    if frames == 0 {
+                        Ok(DecodeChunk::Eof)
+                    } else {
+                        Ok(DecodeChunk::Frames {
+                            channels: ch,
+                            packet_bytes: frames * ch * 2,
+                            packet_dur: frames as u64,
+                        })
+                    }
+                } else {
+                    loop_res
                 }
-            },
+            }
         }
     }
 }
 
 enum OutputStreamInner {
-    Cpal(Stream),
+    Cpal {
+        stream: Stream,
+        paused: Arc<AtomicBool>,
+    },
     #[cfg(target_os = "windows")]
     WasapiExclusive(crate::exclusive::wasapi::WasapiExclusiveStream),
     Lan(crate::lan_audio::LanOutputStream),
@@ -1269,7 +1378,10 @@ enum OutputStreamInner {
 impl OutputStreamInner {
     fn play(&self) -> Result<()> {
         match self {
-            Self::Cpal(s) => s.play().map_err(Into::into),
+            Self::Cpal { stream, paused } => {
+                paused.store(false, Ordering::Release);
+                stream.play().map_err(Into::into)
+            }
             #[cfg(target_os = "windows")]
             Self::WasapiExclusive(s) => s.play(),
             Self::Lan(s) => s.play(),
@@ -1278,7 +1390,13 @@ impl OutputStreamInner {
 
     fn pause(&self) -> Result<()> {
         match self {
-            Self::Cpal(s) => s.pause().map_err(Into::into),
+            Self::Cpal { stream, paused } => {
+                // Software-guarded pause guarantees instant, zero-drain silence even on Linux
+                // ALSA/PipeWire/PulseAudio plugins where `snd_pcm_pause` returns EBADFD / unsupported.
+                paused.store(true, Ordering::Release);
+                let _ = stream.pause();
+                Ok(())
+            }
             #[cfg(target_os = "windows")]
             Self::WasapiExclusive(s) => s.pause(),
             Self::Lan(s) => s.pause(),
@@ -1682,7 +1800,8 @@ fn spawn_progressive_ram_loader(
                     }
                     Ok(DecodeChunk::Reset) => continue,
                     Ok(DecodeChunk::Eof) => break,
-                    Err(_) => {
+                    Err(e) => {
+                        crate::debug_log::error(format!("RAM loader decode error: {e}"));
                         loader_buf.overflowed.store(true, Ordering::Release);
                         break;
                     }
@@ -3055,9 +3174,11 @@ fn try_play_dsd_dop(
     let (mut vis_prod, mut vis_cons) = HeapRb::<f32>::new(rb_samples).split();
     let played_frames = Arc::new(AtomicU64::new(0));
     let seek_gen = Arc::new(AtomicU64::new(0));
+    let dop_paused = Arc::new(AtomicBool::new(spec.start_paused));
 
     let cb_played = Arc::clone(&played_frames);
     let cb_seek_gen = Arc::clone(&seek_gen);
+    let cb_paused = Arc::clone(&dop_paused);
     let cb_vis = Arc::clone(visual_tap);
     let cb_events = events.clone();
     let mut cb_gen = 0u64;
@@ -3073,6 +3194,19 @@ fn try_play_dsd_dop(
                     dop_cons.clear();
                     vis_cons.clear();
                     cb_gen = g;
+                }
+                if cb_paused.load(Ordering::Acquire) {
+                    for frame in data.as_chunks_mut::<2>().0 {
+                        let sil: i32 = if idle_marker_toggle {
+                            0xFA69_6900_u32 as i32
+                        } else {
+                            0x0569_6900_u32 as i32
+                        };
+                        idle_marker_toggle = !idle_marker_toggle;
+                        frame[0] = sil;
+                        frame[1] = sil;
+                    }
+                    return;
                 }
                 let mut sum_sq_l = 0.0_f32;
                 let mut sum_sq_r = 0.0_f32;
@@ -3186,13 +3320,17 @@ fn try_play_dsd_dop(
             match cmd {
                 AudioCommand::Pause => {
                     paused = true;
+                    dop_paused.store(true, Ordering::Release);
                     let _ = stream.pause();
                     visual_tap.set_active(false);
+                    let _ = events.send(AudioEvent::Playing(false));
                 }
                 AudioCommand::Resume => {
                     paused = false;
+                    dop_paused.store(false, Ordering::Release);
                     let _ = stream.play();
                     visual_tap.set_active(true);
+                    let _ = events.send(AudioEvent::Playing(true));
                 }
                 AudioCommand::Stop => {
                     visual_tap.set_active(false);
@@ -3464,6 +3602,7 @@ fn open_with_config(
     let played_frames = Arc::new(AtomicU64::new(0));
     let seek_generation = Arc::new(AtomicU64::new(0));
     let reopen_needed = Arc::new(AtomicBool::new(false));
+    let stream_paused = Arc::new(AtomicBool::new(true));
 
     macro_rules! mk {
         ($ty:ty) => {
@@ -3480,6 +3619,7 @@ fn open_with_config(
                 dsp,
                 &played_frames,
                 &seek_generation,
+                &stream_paused,
                 &reopen_needed,
                 events,
             ) {
@@ -3509,7 +3649,10 @@ fn open_with_config(
     let hw_rate_switched = exclusive_guard.status.hw_rate_switched;
     Ok((
         OutputStream {
-            stream: OutputStreamInner::Cpal(stream),
+            stream: OutputStreamInner::Cpal {
+                stream,
+                paused: stream_paused,
+            },
             sample_rate: output_rate,
             channels,
             format_label: format_sample_format_label(output.format),
@@ -3595,6 +3738,7 @@ fn build_stream<T: CpalSample>(
     dsp_params: &Arc<SharedDspParams>,
     played_frames: &Arc<AtomicU64>,
     seek_generation: &Arc<AtomicU64>,
+    stream_paused: &Arc<AtomicBool>,
     reopen_needed: &Arc<AtomicBool>,
     events: &Sender<AudioEvent>,
 ) -> Result<Stream> {
@@ -3608,6 +3752,7 @@ fn build_stream<T: CpalSample>(
     let dsp_params = Arc::clone(dsp_params);
     let played_frames = Arc::clone(played_frames);
     let seek_generation = Arc::clone(seek_generation);
+    let stream_paused = Arc::clone(stream_paused);
     let reopen_flag = Arc::clone(reopen_needed);
     let mut callback_generation = 0;
     let mut smoothed_gain = if direct_volume_lock.load(Ordering::Relaxed) {
@@ -3633,6 +3778,10 @@ fn build_stream<T: CpalSample>(
                 consumer.clear();
                 dsp.reset_state();
                 callback_generation = generation;
+            }
+            if stream_paused.load(Ordering::Acquire) {
+                data.fill(T::from_float(0.0));
+                return;
             }
             dsp.sync(&dsp_params);
             let bp = bit_perfect.load(Ordering::Relaxed);

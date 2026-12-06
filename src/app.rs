@@ -941,7 +941,9 @@ impl TxPlayerApp {
         let is_screenshot = arguments.iter().any(|a| a == "--screenshot");
 
         let media_bridge = OsMediaBridge::new(context);
-        let tray_bridge = SystemTrayBridge::new(is_screenshot);
+        let tray_bridge = SystemTrayBridge::new(is_screenshot, context.egui_ctx.clone());
+        let lan_remote = LanRemoteServer::new();
+        lan_remote.attach_egui_ctx(context.egui_ctx.clone());
         let watcher = FolderWatcher::spawn(
             store.active().folders.clone(),
             preferences.auto_watch_folders && !is_screenshot,
@@ -1093,7 +1095,7 @@ impl TxPlayerApp {
             show_quick_help: false,
             quick_help_tab: QuickHelpTab::FirstSteps,
             abx_lab: AbxLabState::default(),
-            lan_remote: LanRemoteServer::new(),
+            lan_remote,
             lan_remote_last_sync: Instant::now(),
             txlink_receiver: TxLinkReceiverServer::new(),
             manual_lan_name: String::new(),
@@ -3399,6 +3401,8 @@ impl TxPlayerApp {
                         let target = pos.clamp(0.0, self.duration.max(pos));
                         self.audio.seek(target);
                         self.position = target;
+                        self.media_bridge
+                            .sync_playback(true, self.playing, self.position);
                     }
                 }
                 OsMediaCommand::SeekRel(delta) => {
@@ -3406,7 +3410,24 @@ impl TxPlayerApp {
                         let target = (self.position + delta).clamp(0.0, self.duration.max(0.0));
                         self.audio.seek(target);
                         self.position = target;
+                        self.media_bridge
+                            .sync_playback(true, self.playing, self.position);
                     }
+                }
+                OsMediaCommand::SetVolume(vol) => {
+                    self.volume = vol.clamp(0.0, 1.0);
+                    self.audio.set_volume(self.volume);
+                    #[cfg(target_os = "linux")]
+                    self.media_bridge.sync_volume(self.volume);
+                }
+                OsMediaCommand::Raise => {
+                    context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                OsMediaCommand::Quit => {
+                    self.force_quit = true;
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -4181,6 +4202,7 @@ impl TxPlayerApp {
             Vec::new()
         };
         if !ipc_batches.is_empty() {
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             context.send_viewport_cmd(egui::ViewportCommand::Focus);
             for paths in ipc_batches {
@@ -6864,6 +6886,23 @@ impl TxPlayerApp {
                     self.visualizer.mode,
                     VisualizerMode::PianoHarmonic | VisualizerMode::PianoRoll
                 ) {
+                    if pill_button(
+                        ui,
+                        "Chords",
+                        None,
+                        if self.plugins.visualizers.show_chord_readout {
+                            PillStyle::Active
+                        } else {
+                            PillStyle::Secondary
+                        },
+                        &p,
+                    )
+                    .on_hover_text("Toggle real-time detected chord & note text overlay")
+                    .clicked()
+                    {
+                        self.plugins.visualizers.show_chord_readout =
+                            !self.plugins.visualizers.show_chord_readout;
+                    }
                     let eng = self.plugins.visualizers.piano_engine;
                     if pill_button(ui, eng.short_name(), Some(Icon::Plugin), PillStyle::Secondary, &p)
                         .on_hover_text(format!(
@@ -10931,13 +10970,18 @@ impl TxPlayerApp {
                     }
                 }
                 modals::NetworkSourcesAction::ImportRadioPlaylist => {
-                    let tx = self.dialog_sender.clone();
-                    thread::spawn(move || {
-                        let picked = rfd::FileDialog::new()
-                            .add_filter("Radio Playlists", &["m3u", "m3u8", "pls"])
-                            .pick_file();
-                        let _ = tx.send(DialogEvent::ImportRadioPlaylist(picked));
-                    });
+                    if !self.dialog_open {
+                        self.dialog_open = true;
+                        let tx = self.dialog_sender.clone();
+                        let wake = context.clone();
+                        thread::spawn(move || {
+                            let picked = rfd::FileDialog::new()
+                                .add_filter("Radio Playlists", &["m3u", "m3u8", "pls"])
+                                .pick_file();
+                            let _ = tx.send(DialogEvent::ImportRadioPlaylist(picked));
+                            wake.request_repaint();
+                        });
+                    }
                 }
                 modals::NetworkSourcesAction::SubsonicPing => {
                     let cfg = self.plugins.subsonic.clone();
@@ -10987,11 +11031,16 @@ impl TxPlayerApp {
             match modals::show_converter_modal(context, &mut self.converter, &p) {
                 modals::ConverterAction::None => {}
                 modals::ConverterAction::PickOutputDir => {
-                    let tx = self.dialog_sender.clone();
-                    thread::spawn(move || {
-                        let picked = rfd::FileDialog::new().pick_folder();
-                        let _ = tx.send(DialogEvent::PickConvertDir(picked));
-                    });
+                    if !self.dialog_open {
+                        self.dialog_open = true;
+                        let tx = self.dialog_sender.clone();
+                        let wake = context.clone();
+                        thread::spawn(move || {
+                            let picked = rfd::FileDialog::new().pick_folder();
+                            let _ = tx.send(DialogEvent::PickConvertDir(picked));
+                            wake.request_repaint();
+                        });
+                    }
                 }
                 modals::ConverterAction::StartConvert => {
                     let items = self.converter.items.clone();
@@ -14674,9 +14723,18 @@ impl eframe::App for TxPlayerApp {
             }
         }
 
-        // Guarantee standard arrow mouse cursor everywhere in the application.
+        // Guarantee standard arrow mouse cursor inside the app while preserving
+        // borderless window-edge resize cursors on Windows & Linux.
         context.output_mut(|output| {
-            output.cursor_icon = CursorIcon::Default;
+            if !matches!(
+                output.cursor_icon,
+                CursorIcon::ResizeHorizontal
+                    | CursorIcon::ResizeVertical
+                    | CursorIcon::ResizeNwSe
+                    | CursorIcon::ResizeNeSw
+            ) {
+                output.cursor_icon = CursorIcon::Default;
+            }
         });
     }
 }

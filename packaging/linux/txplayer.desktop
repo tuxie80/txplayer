@@ -7,6 +7,6 @@ Exec=txplayer %F
 Icon=txplayer
 Terminal=false
 Categories=AudioVideo;Audio;Player;Music;
-MimeType=audio/flac;audio/mpeg;audio/mp4;audio/x-wav;audio/wav;audio/ogg;audio/opus;audio/aiff;audio/x-aiff;audio/x-wavpack;audio/x-ape;audio/x-dsf;audio/x-dff;application/x-cue;
+MimeType=audio/flac;audio/mpeg;audio/mp4;audio/x-m4a;audio/aac;audio/x-wav;audio/wav;audio/ogg;audio/opus;audio/aiff;audio/x-aiff;audio/x-wavpack;audio/x-ape;audio/x-dsf;audio/x-dff;application/x-cue;audio/x-mpegurl;audio/mpegurl;audio/x-scpls;
 StartupWMClass=txplayer
 Keywords=music;audio;player;flac;dsd;hi-res;audiophile;piano;

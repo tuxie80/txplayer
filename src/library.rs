@@ -1920,7 +1920,16 @@ pub fn collect_supported_files(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
             audio_files.push(path.to_path_buf());
         }
     } else if path.is_dir() {
-        for entry in WalkDir::new(path)
+        // Resolve a symlinked root directory (e.g. `~/Music -> /mnt/nas/Music` on Linux)
+        // while keeping `follow_links(false)` inside the walk to prevent symlink cycles.
+        let walk_root = if std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        for entry in WalkDir::new(&walk_root)
             .follow_links(false)
             .into_iter()
             .filter_map(Result::ok)

@@ -67,6 +67,7 @@ pub enum RemoteCommand {
 pub struct LanRemoteServer {
     running: Arc<AtomicBool>,
     snapshot: Arc<Mutex<RemoteSnapshot>>,
+    egui_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     pub rx: Receiver<RemoteCommand>,
     tx: Sender<RemoteCommand>,
     pub port: u16,
@@ -80,11 +81,18 @@ impl LanRemoteServer {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             snapshot: Arc::new(Mutex::new(RemoteSnapshot::default())),
+            egui_ctx: Arc::new(Mutex::new(None)),
             rx,
             tx,
             port: 7878,
             lan_url: None,
             last_error: None,
+        }
+    }
+
+    pub fn attach_egui_ctx(&self, ctx: eframe::egui::Context) {
+        if let Ok(mut guard) = self.egui_ctx.lock() {
+            *guard = Some(ctx);
         }
     }
 
@@ -126,6 +134,7 @@ impl LanRemoteServer {
         self.running = flag.clone();
         let snap = self.snapshot.clone();
         let tx = self.tx.clone();
+        let egui_ctx = Arc::clone(&self.egui_ctx);
 
         thread::Builder::new()
             .name("txplayer-lan-remote".into())
@@ -135,10 +144,11 @@ impl LanRemoteServer {
                         Ok((stream, _)) => {
                             let snap_c = Arc::clone(&snap);
                             let tx_c = tx.clone();
+                            let ctx_c = Arc::clone(&egui_ctx);
                             let _ = thread::Builder::new()
                                 .name("txplayer-lan-client".into())
                                 .spawn(move || {
-                                    handle_http_client(stream, &snap_c, &tx_c);
+                                    handle_http_client(stream, &snap_c, &tx_c, &ctx_c);
                                 });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -278,6 +288,7 @@ fn handle_http_client(
     mut stream: TcpStream,
     snapshot: &Arc<Mutex<RemoteSnapshot>>,
     tx: &Sender<RemoteCommand>,
+    egui_ctx: &Arc<Mutex<Option<eframe::egui::Context>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(900)));
@@ -323,6 +334,13 @@ fn handle_http_client(
         .map(|g| g.clone())
         .unwrap_or_default();
     let (status, ctype, body) = dispatch_remote_request(line, &snap, tx);
+    if path == "/api/cmd"
+        && status == "200 OK"
+        && let Ok(guard) = egui_ctx.lock()
+        && let Some(ctx) = guard.as_ref()
+    {
+        ctx.request_repaint();
+    }
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()

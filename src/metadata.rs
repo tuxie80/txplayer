@@ -584,8 +584,10 @@ pub(crate) fn find_sidecar_cover(audio_path: &Path) -> Option<PathBuf> {
         "cover.png",
         "cover.webp",
         "folder.jpg",
+        "folder.jpeg",
         "folder.png",
         "front.jpg",
+        "front.jpeg",
         "front.png",
         "artwork.jpg",
         "artwork.png",
@@ -599,7 +601,25 @@ pub(crate) fn find_sidecar_cover(audio_path: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    None
+    // Case-insensitive fallback for Linux/Unix case-sensitive filesystems (e.g. COVER.JPG, FOLDER.PNG)
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(usize, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lc = name.to_ascii_lowercase();
+        if let Some(rank) = CANDIDATES.iter().position(|c| *c == lc)
+            && best.as_ref().is_none_or(|(b, _)| rank < *b)
+        {
+            best = Some((rank, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn read_tags(tags: &[symphonia::core::meta::Tag], output: &mut Tags) {

@@ -420,6 +420,32 @@ impl ArchivePcmDecoder {
         Ok(dec)
     }
 
+    /// Generic `ffmpeg` PCM fallback decoder for standard files (e.g. MP3 bitstreams that trigger
+    /// `symphonia` `mpa: invalid main_data offset` decode errors).
+    pub fn open_pcm_fallback(
+        path: &Path,
+        sample_rate: u32,
+        channels: u16,
+        start_secs: f64,
+    ) -> Result<Self> {
+        let info = ArchiveInfo {
+            codec: "FFmpeg-Fallback",
+            sample_rate: sample_rate.max(8_000),
+            bit_depth: None,
+            channels: channels.max(1),
+            duration_secs: None,
+            nominal_bitrate: None,
+        };
+        let mut dec = Self {
+            path: path.to_path_buf(),
+            info,
+            child: None,
+            reader: None,
+        };
+        dec.spawn_at(start_secs.max(0.0))?;
+        Ok(dec)
+    }
+
     fn spawn_at(&mut self, start_secs: f64) -> Result<()> {
         self.kill_child();
         let ffmpeg = find_ffmpeg().ok_or_else(|| {

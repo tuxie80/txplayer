@@ -12,29 +12,33 @@ if [[ "${1:-}" != "--skip-build" ]]; then
 fi
 
 rm -rf "$OUT"
-mkdir -p "$OUT/deb/DEBIAN" \
-         "$OUT/deb/usr/bin" \
-         "$OUT/deb/usr/share/applications" \
-         "$OUT/deb/usr/share/icons/hicolor/256x256/apps" \
-         "$OUT/deb/usr/share/doc/txplayer" \
-         "$OUT/portable"
+mkdir -p "$OUT/portable"
 
-# 1. Debian / Ubuntu .deb package
-cp "$BIN" "$OUT/deb/usr/bin/txplayer"
-chmod 0755 "$OUT/deb/usr/bin/txplayer"
-cp "$ROOT/packaging/linux/txplayer.desktop" "$OUT/deb/usr/share/applications/txplayer.desktop"
-cp "$ROOT/assets/AppIcon.png" "$OUT/deb/usr/share/icons/hicolor/256x256/apps/txplayer.png"
-cp "$ROOT/LICENSE" "$OUT/deb/usr/share/doc/txplayer/copyright"
+# 1. Debian / Ubuntu .deb package (built when dpkg-deb is available)
+if command -v dpkg-deb >/dev/null 2>&1; then
+    mkdir -p "$OUT/deb/DEBIAN" \
+             "$OUT/deb/usr/bin" \
+             "$OUT/deb/usr/share/applications" \
+             "$OUT/deb/usr/share/icons/hicolor/256x256/apps" \
+             "$OUT/deb/usr/share/icons/hicolor/scalable/apps" \
+             "$OUT/deb/usr/share/doc/txplayer"
 
-INSTALLED_KB="$(du -sk "$OUT/deb/usr" | awk '{print $1}')"
-cat > "$OUT/deb/DEBIAN/control" <<EOF
+    cp "$BIN" "$OUT/deb/usr/bin/txplayer"
+    chmod 0755 "$OUT/deb/usr/bin/txplayer"
+    cp "$ROOT/packaging/linux/txplayer.desktop" "$OUT/deb/usr/share/applications/txplayer.desktop"
+    cp "$ROOT/assets/AppIcon.png" "$OUT/deb/usr/share/icons/hicolor/256x256/apps/txplayer.png"
+    cp "$ROOT/assets/AppIcon.svg" "$OUT/deb/usr/share/icons/hicolor/scalable/apps/txplayer.svg"
+    cp "$ROOT/LICENSE" "$OUT/deb/usr/share/doc/txplayer/copyright"
+
+    INSTALLED_KB="$(du -sk "$OUT/deb/usr" | awk '{print $1}')"
+    cat > "$OUT/deb/DEBIAN/control" <<EOF
 Package: txplayer
 Version: ${VER}
 Section: sound
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
-Depends: libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libxkbcommon0
+Depends: libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libssl3t64 | libssl3, libxkbcommon0
 Maintainer: Tuxie <tuxie@tuxie.eu>
 Homepage: https://tuxie.eu/txplayer/
 Description: Native Rust audiophile music player, 88-key visualizer & master library
@@ -44,28 +48,44 @@ Description: Native Rust audiophile music player, 88-key visualizer & master lib
  Blind ABX Lab, and an offline master library database.
 EOF
 
-dpkg-deb --root-owner-group --build "$OUT/deb" "$OUT/txplayer_${VER}_amd64.deb"
+    dpkg-deb --root-owner-group --build "$OUT/deb" "$OUT/txplayer_${VER}_amd64.deb"
+    printf '%s\n' "$OUT/txplayer_${VER}_amd64.deb"
+else
+    echo "Note: dpkg-deb not found; skipping .deb build and creating portable .tar.gz." >&2
+fi
 
 # 2. Universal Linux portable .tar.gz with user-local desktop installer
 cp "$BIN" "$OUT/portable/txplayer"
 chmod 0755 "$OUT/portable/txplayer"
 cp "$ROOT/packaging/linux/txplayer.desktop" "$OUT/portable/txplayer.desktop"
 cp "$ROOT/assets/AppIcon.png" "$OUT/portable/txplayer.png"
+cp "$ROOT/assets/AppIcon.svg" "$OUT/portable/txplayer.svg"
 cp "$ROOT/README.md" "$OUT/portable/README.md"
 cp "$ROOT/LICENSE" "$OUT/portable/LICENSE"
 cat > "$OUT/portable/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
+mkdir -p "$HOME/.local/bin" \
+         "$HOME/.local/share/applications" \
+         "$HOME/.local/share/icons/hicolor/256x256/apps" \
+         "$HOME/.local/share/icons/hicolor/scalable/apps"
 install -m 0755 "$DIR/txplayer" "$HOME/.local/bin/txplayer"
 install -m 0644 "$DIR/txplayer.png" "$HOME/.local/share/icons/hicolor/256x256/apps/txplayer.png"
+if [[ -f "$DIR/txplayer.svg" ]]; then
+    install -m 0644 "$DIR/txplayer.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/txplayer.svg"
+fi
 sed "s|^Exec=txplayer|Exec=$HOME/.local/bin/txplayer|" "$DIR/txplayer.desktop" > "$HOME/.local/share/applications/txplayer.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
 echo "Installed TxPlayer to $HOME/.local/bin/txplayer"
 EOF
 chmod 0755 "$OUT/portable/install.sh"
 
 tar -czf "$OUT/txplayer-v${VER}-linux-x86_64.tar.gz" -C "$OUT/portable" .
 
-printf '%s\n' "$OUT/txplayer_${VER}_amd64.deb"
 printf '%s\n' "$OUT/txplayer-v${VER}-linux-x86_64.tar.gz"

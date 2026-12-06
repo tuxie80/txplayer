@@ -127,7 +127,14 @@ fn take_snapshot(folders: &[PathBuf]) -> HashMap<PathBuf, (u64, u64)> {
         if !folder.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(folder)
+        let walk_root = if std::fs::symlink_metadata(folder)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone())
+        } else {
+            folder.clone()
+        };
+        for entry in WalkDir::new(&walk_root)
             .follow_links(false)
             .into_iter()
             .filter_map(Result::ok)

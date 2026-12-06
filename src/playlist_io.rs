@@ -44,8 +44,8 @@ pub fn import_playlist_paths(src: &Path) -> Result<Vec<PathBuf>> {
         if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             continue;
         }
-        let cleaned = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        let candidate = PathBuf::from(cleaned);
+        let cleaned = decode_playlist_entry_path(trimmed);
+        let candidate = PathBuf::from(&cleaned);
         let resolved = if candidate.is_absolute() {
             candidate
         } else {
@@ -53,9 +53,59 @@ pub fn import_playlist_paths(src: &Path) -> Result<Vec<PathBuf>> {
         };
         if resolved.exists() {
             out.push(resolved);
+            continue;
+        }
+        // Fallback for Windows-authored playlists with backslash separators on Unix/Linux
+        #[cfg(unix)]
+        if cleaned.contains('\\') {
+            let unix_rel = cleaned.replace('\\', "/");
+            let alt = PathBuf::from(&unix_rel);
+            let alt_resolved = if alt.is_absolute() {
+                alt
+            } else {
+                base_dir.join(alt)
+            };
+            if alt_resolved.exists() {
+                out.push(alt_resolved);
+            }
         }
     }
     Ok(out)
+}
+
+fn decode_playlist_entry_path(entry: &str) -> String {
+    if let Some(rest) = entry.strip_prefix("file://") {
+        let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode_uri(stripped);
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else {
+        entry.to_string()
+    }
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Extracts `http://` and `https://` Internet Radio stream URLs from an `.m3u`, `.m3u8`, or `.pls` file.

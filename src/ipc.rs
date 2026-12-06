@@ -233,11 +233,16 @@ impl SingleInstanceServer {
         }
         let content = format!("{port}\n{token}\n");
         let tmp = port_file.with_extension("port.tmp");
-        if fs::write(&tmp, &content).is_ok() && fs::rename(&tmp, &port_file).is_err() {
-            let _ = fs::write(&port_file, &content);
-            let _ = fs::remove_file(&tmp);
+        if fs::write(&tmp, &content).is_ok() {
+            set_owner_only_permissions(&tmp);
+            if fs::rename(&tmp, &port_file).is_err() {
+                let _ = fs::write(&port_file, &content);
+                set_owner_only_permissions(&port_file);
+                let _ = fs::remove_file(&tmp);
+            }
         } else if !port_file.exists() {
             let _ = fs::write(&port_file, &content);
+            set_owner_only_permissions(&port_file);
         }
 
         let (tx, rx) = unbounded::<Vec<PathBuf>>();
@@ -295,6 +300,18 @@ impl Drop for SingleInstanceServer {
         {
             let _ = fs::remove_file(&self.port_file);
         }
+    }
+}
+
+fn set_owner_only_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 

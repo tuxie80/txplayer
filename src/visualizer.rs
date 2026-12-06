@@ -1553,7 +1553,7 @@ impl VisualizerState {
                         FontId::monospace(8.0),
                         palette.faint.gamma_multiply(0.85),
                     );
-                    lx += 26.0;
+                    lx += 30.0;
                 }
             }
         }

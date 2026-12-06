@@ -1042,7 +1042,7 @@ pub struct VisualizerPluginConfig {
     pub enable_mastering_vu: bool,
     #[serde(default)]
     pub piano_engine: PianoEngineId,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_chord_readout: bool,
     #[serde(default = "default_true")]
     pub harmonic_cancellation: bool,
@@ -1058,7 +1058,7 @@ impl Default for VisualizerPluginConfig {
             enable_stereo_scope: true,
             enable_mastering_vu: true,
             piano_engine: PianoEngineId::PrecisionCqt,
-            show_chord_readout: true,
+            show_chord_readout: false,
             harmonic_cancellation: true,
         }
     }
@@ -1265,6 +1265,7 @@ mod tests {
     fn plugin_config_deserializes_empty_json_with_defaults() {
         let cfg: PluginConfig = serde_json::from_str("{}").expect("default deserialization");
         assert_eq!(cfg.visualizers.piano_engine, PianoEngineId::PrecisionCqt);
+        assert!(!cfg.visualizers.show_chord_readout);
         assert!(cfg.visualizers.harmonic_cancellation);
         assert!(cfg.tag_providers.musicbrainz);
         assert!(!cfg.dsp.enabled);

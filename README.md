@@ -6,7 +6,7 @@
 
 **Fast, 100% free native Rust audiophile music player, 88-key piano &amp; spectrogram visualizer, and offline master music library.**
 
-[![Version](https://img.shields.io/badge/version-1.13.0-2dd4bf)](https://github.com/tuxie80/txplayer/releases/latest) [![License](https://img.shields.io/badge/license-MIT-0f8c7d)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Audio](https://img.shields.io/badge/audio-Bit--Perfect%20%C2%B7%20DoP%20%C2%B7%2064--bit%20DSP-2aa198)](docs/USER_GUIDE.md) [![Built with Gemini 4 Neon](https://img.shields.io/badge/Built%20with-Gemini%204%20Neon-4285F4?logo=googlegemini&logoColor=white)](https://gemini.google.com/)
+[![Version](https://img.shields.io/badge/version-1.13.1-2dd4bf)](https://github.com/tuxie80/txplayer/releases/latest) [![License](https://img.shields.io/badge/license-MIT-0f8c7d)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Audio](https://img.shields.io/badge/audio-Bit--Perfect%20%C2%B7%20DoP%20%C2%B7%2064--bit%20DSP-2aa198)](docs/USER_GUIDE.md) [![Built with Gemini 4 Neon](https://img.shields.io/badge/Built%20with-Gemini%204%20Neon-4285F4?logo=googlegemini&logoColor=white)](https://gemini.google.com/)
 
 **[Website &amp; Tour (tuxie.eu/txplayer)](https://tuxie.eu/txplayer)** · **[Download Installers](https://github.com/tuxie80/txplayer/releases/latest)** · **[5-Min Quick Start](docs/QUICK_START.md)** · **[Full User Guide](docs/USER_GUIDE.md)**
 
@@ -29,13 +29,13 @@
 
 ## Download
 
-Grab ready-to-run native installers from **[GitHub Releases (`v1.13.0`)](https://github.com/tuxie80/txplayer/releases/latest)**:
+Grab ready-to-run native installers from **[GitHub Releases (`v1.13.1`)](https://github.com/tuxie80/txplayer/releases/latest)**:
 
 | Platform | Installer | Portable |
 | :--- | :--- | :--- |
-| **macOS (Apple Silicon)** | [`TxPlayer-v1.13.0-macos-arm64.dmg`](https://github.com/tuxie80/txplayer/releases/download/v1.13.0/TxPlayer-v1.13.0-macos-arm64.dmg) | [`txplayer-v1.13.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txplayer/releases/download/v1.13.0/txplayer-v1.13.0-macos-arm64.tar.gz) |
-| **Windows (x64)** | [`TxPlayer-v1.13.0-windows-x86_64-setup.exe`](https://github.com/tuxie80/txplayer/releases/download/v1.13.0/TxPlayer-v1.13.0-windows-x86_64-setup.exe) | [`txplayer-v1.13.0-windows-x86_64.zip`](https://github.com/tuxie80/txplayer/releases/download/v1.13.0/txplayer-v1.13.0-windows-x86_64.zip) |
-| **Linux (x86_64)** | [`txplayer_1.13.0_amd64.deb`](https://github.com/tuxie80/txplayer/releases/download/v1.13.0/txplayer_1.13.0_amd64.deb) | [`txplayer-v1.13.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txplayer/releases/download/v1.13.0/txplayer-v1.13.0-linux-x86_64.tar.gz) |
+| **macOS (Apple Silicon)** | [`TxPlayer-v1.13.1-macos-arm64.dmg`](https://github.com/tuxie80/txplayer/releases/download/v1.13.1/TxPlayer-v1.13.1-macos-arm64.dmg) | [`txplayer-v1.13.1-macos-arm64.tar.gz`](https://github.com/tuxie80/txplayer/releases/download/v1.13.1/txplayer-v1.13.1-macos-arm64.tar.gz) |
+| **Windows (x64)** | [`TxPlayer-v1.13.1-windows-x86_64-setup.exe`](https://github.com/tuxie80/txplayer/releases/download/v1.13.1/TxPlayer-v1.13.1-windows-x86_64-setup.exe) | [`txplayer-v1.13.1-windows-x86_64.zip`](https://github.com/tuxie80/txplayer/releases/download/v1.13.1/txplayer-v1.13.1-windows-x86_64.zip) |
+| **Linux (x86_64)** | [`txplayer_1.13.1_amd64.deb`](https://github.com/tuxie80/txplayer/releases/download/v1.13.1/txplayer_1.13.1_amd64.deb) | [`txplayer-v1.13.1-linux-x86_64.tar.gz`](https://github.com/tuxie80/txplayer/releases/download/v1.13.1/txplayer-v1.13.1-linux-x86_64.tar.gz) |
 
 ---
 

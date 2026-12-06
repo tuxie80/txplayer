@@ -609,28 +609,53 @@ fn resolve_cue_audio_file(cue_dir: &Path, filename: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    // Case-insensitive exact match inside cue_dir (common for Windows-created CUE sheets on Linux/macOS)
-    let lower_target = filename.to_ascii_lowercase();
-    if let Ok(entries) = std::fs::read_dir(cue_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase() == lower_target)
-            {
-                return Some(p);
-            }
+    // Normalize Windows backslash paths inside CUE sheets on Unix (e.g. `CD1\Album.flac`)
+    let slash_norm = filename.replace('\\', "/");
+    if slash_norm != filename {
+        let normalized = cue_dir.join(&slash_norm);
+        if normalized.is_file() {
+            return Some(normalized);
         }
     }
-    // Common real-world case: CUE references `Album.wav` while the user transcoded to `Album.flac` or `.dsf`
-    let stem = Path::new(filename).file_stem()?.to_string_lossy();
+    // Extract bare filename component in case the CUE embedded an absolute or subdirectory Windows path
+    let bare_name = slash_norm.rsplit('/').next().unwrap_or(&slash_norm);
+    if bare_name != filename {
+        let bare = cue_dir.join(bare_name);
+        if bare.is_file() {
+            return Some(bare);
+        }
+    }
+    // Case-insensitive exact match inside cue_dir (common for Windows-created CUE sheets on Linux/macOS)
+    let lower_target = bare_name.to_ascii_lowercase();
+    let dir_entries: Vec<PathBuf> = std::fs::read_dir(cue_dir)
+        .ok()
+        .map(|it| it.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+        .unwrap_or_default();
+    for p in &dir_entries {
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase() == lower_target)
+        {
+            return Some(p.clone());
+        }
+    }
+    // Common real-world case: CUE references `Album.wav` while the user transcoded to `Album.flac` or `ALBUM.FLAC`
+    let stem = Path::new(bare_name).file_stem()?.to_string_lossy();
+    let stem_lower = stem.to_ascii_lowercase();
     for ext in [
-        "flac", "dsf", "dff", "wav", "bin", "m4a", "aiff", "aif", "mp3", "ogg",
+        "flac", "dsf", "dff", "wav", "bin", "m4a", "aiff", "aif", "mp3", "ogg", "wv", "ape",
     ] {
         let candidate = cue_dir.join(format!("{stem}.{ext}"));
         if candidate.is_file() {
             return Some(candidate);
+        }
+        let wanted = format!("{stem_lower}.{ext}");
+        if let Some(found) = dir_entries.iter().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+        }) {
+            return Some(found.clone());
         }
     }
     None

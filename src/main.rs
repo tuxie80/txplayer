@@ -18,6 +18,8 @@ mod lan_audio;
 mod lan_cast;
 mod lan_mdns;
 mod library;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
 mod lyrics;
 mod media_controls;
 mod metadata;
@@ -103,11 +105,16 @@ fn main() -> Result<()> {
 
     let layout = startup_window_layout();
 
+    #[cfg(target_os = "linux")]
+    let app_id = "txplayer";
+    #[cfg(not(target_os = "linux"))]
+    let app_id = "com.txplayer.player";
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TxPlayer")
         .with_inner_size(layout.init_size)
         .with_min_inner_size(layout.min_size)
-        .with_app_id("com.txplayer.player");
+        .with_app_id(app_id);
     if let Some(pos) = layout.init_pos {
         viewport = viewport.with_position(pos);
     }

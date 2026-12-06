@@ -673,7 +673,9 @@ impl HttpStreamDecoder {
     }
 
     fn open_ffmpeg_stream(url: &str, sym_err: Option<anyhow::Error>) -> Result<Self> {
-        let mut child = Command::new("ffmpeg")
+        let ffmpeg_bin = crate::tagger::find_ffmpeg()
+            .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+        let mut child = Command::new(ffmpeg_bin)
             .args([
                 "-hide_banner",
                 "-loglevel",
