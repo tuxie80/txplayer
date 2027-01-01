@@ -29,6 +29,7 @@ mod playlist_io;
 mod plugins;
 mod remote;
 mod scrobble;
+mod secrets;
 mod stream_source;
 mod tagger;
 mod theme;

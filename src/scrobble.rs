@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Sender, bounded};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -17,15 +17,17 @@ use crate::stream_source::{http_post_body, md5_hex};
 pub struct ScrobbleConfig {
     #[serde(default)]
     pub listenbrainz_enabled: bool,
-    #[serde(default)]
+    /// Stored in OS Keyring (`src/secrets.rs`); `skip_serializing` prevents plaintext disk writes
+    /// while `default` transparently migrates legacy `preferences.json` values on first load.
+    #[serde(default, skip_serializing)]
     pub listenbrainz_token: String,
     #[serde(default)]
     pub lastfm_enabled: bool,
     #[serde(default)]
     pub lastfm_api_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub lastfm_api_secret: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub lastfm_session_key: String,
 }
 
@@ -70,7 +72,7 @@ pub struct ScrobbleWorker {
 
 impl ScrobbleWorker {
     pub fn spawn(initial: ScrobbleConfig) -> Self {
-        let (tx, rx) = unbounded::<ScrobbleMsg>();
+        let (tx, rx) = bounded::<ScrobbleMsg>(64);
         let status = Arc::new(Mutex::new(ScrobbleStatus::default()));
         let t_status = Arc::clone(&status);
 
@@ -92,7 +94,8 @@ impl ScrobbleWorker {
                             if !cfg.any_enabled() || title.trim().is_empty() || artist.trim().is_empty() {
                                 continue;
                             }
-                            if cfg.listenbrainz_enabled && !cfg.listenbrainz_token.trim().is_empty() {
+                            let lb_token = sanitize_header_token(&cfg.listenbrainz_token);
+                            if cfg.listenbrainz_enabled && !lb_token.is_empty() {
                                 let payload = build_listenbrainz_payload(
                                     true,
                                     &title,
@@ -101,7 +104,7 @@ impl ScrobbleWorker {
                                     duration_secs,
                                     None,
                                 );
-                                let auth = format!("Token {}", cfg.listenbrainz_token.trim());
+                                let auth = format!("Token {lb_token}");
                                 if let Err(e) = http_post_body(
                                     "https://api.listenbrainz.org/1/submit-listens",
                                     "application/json",
@@ -139,21 +142,19 @@ impl ScrobbleWorker {
                                     params.push(("duration", ds.as_str()));
                                 }
                                 let body = build_lastfm_form_body(&params, cfg.lastfm_api_secret.trim());
-                                if let Err(e) = http_post_body(
+                                match http_post_body(
                                     "https://ws.audioscrobbler.com/2.0/",
                                     "application/x-www-form-urlencoded",
                                     &[],
                                     body.as_bytes(),
                                     Duration::from_secs(6),
-                                )
-                                .and_then(|(code, b)| {
-                                    if (200..300).contains(&code) {
-                                        Ok(())
-                                    } else {
-                                        Err(anyhow::anyhow!("Last.fm HTTP {code}: {b}"))
+                                ) {
+                                    Ok((code, b)) => {
+                                        if let Err(err) = check_lastfm_response(code, &b) {
+                                            record_err(&t_status, err);
+                                        }
                                     }
-                                }) {
-                                    record_err(&t_status, e.to_string());
+                                    Err(e) => record_err(&t_status, e.to_string()),
                                 }
                             }
                         }
@@ -168,7 +169,8 @@ impl ScrobbleWorker {
                                 continue;
                             }
                             let mut any_ok = false;
-                            if cfg.listenbrainz_enabled && !cfg.listenbrainz_token.trim().is_empty() {
+                            let lb_token = sanitize_header_token(&cfg.listenbrainz_token);
+                            if cfg.listenbrainz_enabled && !lb_token.is_empty() {
                                 let payload = build_listenbrainz_payload(
                                     false,
                                     &title,
@@ -177,7 +179,7 @@ impl ScrobbleWorker {
                                     duration_secs,
                                     Some(started_unix),
                                 );
-                                let auth = format!("Token {}", cfg.listenbrainz_token.trim());
+                                let auth = format!("Token {lb_token}");
                                 match http_post_body(
                                     "https://api.listenbrainz.org/1/submit-listens",
                                     "application/json",
@@ -217,10 +219,10 @@ impl ScrobbleWorker {
                                     body.as_bytes(),
                                     Duration::from_secs(6),
                                 ) {
-                                    Ok((code, _)) if (200..300).contains(&code) => any_ok = true,
-                                    Ok((code, b)) => {
-                                        record_err(&t_status, format!("Last.fm HTTP {code}: {b}"));
-                                    }
+                                    Ok((code, b)) => match check_lastfm_response(code, &b) {
+                                        Ok(()) => any_ok = true,
+                                        Err(err) => record_err(&t_status, err),
+                                    },
                                     Err(e) => record_err(&t_status, e.to_string()),
                                 }
                             }
@@ -238,7 +240,7 @@ impl ScrobbleWorker {
     }
 
     pub fn update_config(&self, cfg: ScrobbleConfig) {
-        let _ = self.tx.send(ScrobbleMsg::UpdateConfig(cfg));
+        let _ = self.tx.try_send(ScrobbleMsg::UpdateConfig(cfg));
     }
 
     pub fn notify_now_playing(
@@ -248,7 +250,7 @@ impl ScrobbleWorker {
         album: String,
         duration_secs: Option<f64>,
     ) {
-        let _ = self.tx.send(ScrobbleMsg::NowPlaying {
+        let _ = self.tx.try_send(ScrobbleMsg::NowPlaying {
             title,
             artist,
             album,
@@ -267,7 +269,7 @@ impl ScrobbleWorker {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = self.tx.send(ScrobbleMsg::Scrobble {
+        let _ = self.tx.try_send(ScrobbleMsg::Scrobble {
             title,
             artist,
             album,
@@ -288,6 +290,32 @@ fn record_err(status: &Arc<Mutex<ScrobbleStatus>>, err: String) {
     if let Ok(mut st) = status.lock() {
         st.last_error = Some(err);
     }
+}
+
+fn sanitize_header_token(token: &str) -> String {
+    token
+        .trim()
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+/// Validates a Last.fm API 2.0 response, catching both non-2xx HTTP statuses and
+/// HTTP 200 JSON error envelopes (`{"error": 9, "message": "Invalid session key"}`).
+fn check_lastfm_response(code: u16, body: &str) -> Result<(), String> {
+    if !(200..300).contains(&code) {
+        return Err(format!("Last.fm HTTP {code}: {body}"));
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(err_code) = json.get("error")
+    {
+        let msg = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("API error");
+        return Err(format!("Last.fm API error {err_code}: {msg}"));
+    }
+    Ok(())
 }
 
 /// Builds a ListenBrainz API v1 JSON payload (`playing_now` or `single`).
@@ -400,5 +428,27 @@ mod tests {
         );
         assert_eq!(s1, s2);
         assert_eq!(s1.len(), 32);
+    }
+
+    #[test]
+    fn lastfm_http_200_json_error_is_detected_as_failure() {
+        let err = check_lastfm_response(
+            200,
+            r#"{"error": 9, "message": "Invalid session key - Please re-authenticate"}"#,
+        )
+        .expect_err("HTTP 200 JSON error must be rejected");
+        assert!(err.contains("9"));
+        assert!(err.contains("Invalid session key"));
+
+        assert!(check_lastfm_response(200, r#"{"scrobbles":{"@attr":{"accepted":1}}}"#).is_ok());
+        assert!(check_lastfm_response(503, "Service Unavailable").is_err());
+    }
+
+    #[test]
+    fn listenbrainz_token_strips_crlf_characters() {
+        assert_eq!(
+            sanitize_header_token("  abc123\r\nX-Injected: evil\n"),
+            "abc123X-Injected: evil"
+        );
     }
 }

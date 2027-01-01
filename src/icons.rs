@@ -328,13 +328,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 ppp,
             );
             painter.rect_stroke(body, 1.8, stroke, StrokeKind::Middle);
-            let tab_pts = vec![
-                pos2(body.left(), body.top()),
-                pos2(body.left(), snap_px(c.y - r * 0.80, ppp)),
-                pos2(snap_px(c.x - r * 0.18, ppp), snap_px(c.y - r * 0.80, ppp)),
-                pos2(snap_px(c.x + r * 0.05, ppp), body.top()),
-            ];
-            painter.add(Shape::line(tab_pts, stroke));
+            let tab_top = snap_px(c.y - r * 0.80, ppp);
+            let p0 = pos2(body.left(), body.top());
+            let p1 = pos2(body.left(), tab_top);
+            let p2 = pos2(snap_px(c.x - r * 0.18, ppp), tab_top);
+            let p3 = pos2(snap_px(c.x + r * 0.05, ppp), body.top());
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
             if icon == Icon::FolderPlus {
                 let pr = r * 0.34;
                 let pc = snap_pos(pos2(c.x, c.y + r * 0.19), ppp);
@@ -446,14 +447,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::External => {
             let r = s * 0.35;
-            let box_pts = vec![
-                pos2(c.x - r * 0.1, c.y - r * 0.85),
-                pos2(c.x - r * 0.85, c.y - r * 0.85),
-                pos2(c.x - r * 0.85, c.y + r * 0.85),
-                pos2(c.x + r * 0.85, c.y + r * 0.85),
-                pos2(c.x + r * 0.85, c.y + r * 0.1),
-            ];
-            painter.add(Shape::line(box_pts, stroke));
+            let p0 = pos2(c.x - r * 0.1, c.y - r * 0.85);
+            let p1 = pos2(c.x - r * 0.85, c.y - r * 0.85);
+            let p2 = pos2(c.x - r * 0.85, c.y + r * 0.85);
+            let p3 = pos2(c.x + r * 0.85, c.y + r * 0.85);
+            let p4 = pos2(c.x + r * 0.85, c.y + r * 0.1);
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
+            painter.line_segment([p3, p4], stroke);
             let tip = pos2(c.x + r * 0.85, c.y - r * 0.85);
             painter.line_segment([pos2(c.x - r * 0.05, c.y + r * 0.05), tip], stroke);
             painter.line_segment([pos2(tip.x - r * 0.55, tip.y), tip], stroke);
@@ -597,18 +599,9 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::StarFilled => {
-            let r_out = s * 0.40;
-            let r_in = s * 0.17;
-            let mut pts = Vec::with_capacity(10);
-            for i in 0..10 {
-                let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-                let r = if i % 2 == 0 { r_out } else { r_in };
-                pts.push(pos2(c.x + r * angle.cos(), c.y + r * angle.sin()));
-            }
-            for i in 0..10 {
-                let next = (i + 1) % 10;
-                painter.add(Shape::convex_polygon(vec![c, pts[i], pts[next]], color, Stroke::NONE));
-            }
+            let pts = star_points(c, s * 0.40, s * 0.17);
+            paint_star_fan(painter, c, &pts, 0, 10, color);
+            painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(0.8, color)));
         }
         Icon::Grid => {
             let r = s * 0.36;
@@ -842,6 +835,51 @@ pub fn icon_button(
     response.on_hover_text(tooltip)
 }
 
+/// Precomputed unit direction vectors for a crisp 5-pointed star (10 vertices, zero runtime trig).
+const STAR_UNIT_DIRS: [(f32, f32); 10] = [
+    (0.0, -1.0),
+    (0.587_785_24, -0.809_017),
+    (0.951_056_54, -0.309_017),
+    (0.951_056_54, 0.309_017),
+    (0.587_785_24, 0.809_017),
+    (0.0, 1.0),
+    (-0.587_785_24, 0.809_017),
+    (-0.951_056_54, 0.309_017),
+    (-0.951_056_54, -0.309_017),
+    (-0.587_785_24, -0.809_017),
+];
+
+#[inline]
+fn star_points(center: Pos2, r_out: f32, r_in: f32) -> [Pos2; 10] {
+    let mut pts = [Pos2::ZERO; 10];
+    for (i, &(dx, dy)) in STAR_UNIT_DIRS.iter().enumerate() {
+        let r = if i.is_multiple_of(2) { r_out } else { r_in };
+        pts[i] = pos2(center.x + r * dx, center.y + r * dy);
+    }
+    pts
+}
+
+fn paint_star_fan(
+    painter: &Painter,
+    center: Pos2,
+    pts: &[Pos2; 10],
+    start: usize,
+    count: usize,
+    color: Color32,
+) {
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(count + 2);
+    mesh.reserve_triangles(count);
+    mesh.colored_vertex(center, color);
+    for step in 0..=count {
+        mesh.colored_vertex(pts[(start + step) % 10], color);
+    }
+    for step in 0..count as u32 {
+        mesh.add_triangle(0, 1 + step, 2 + step);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Paints a single crisp vector 5-pointed star (font-independent across Windows/macOS/Linux!).
 /// `fill_state`: `0` = empty outline, `1` = left half filled, `2` = fully filled.
 pub fn paint_star(
@@ -852,34 +890,18 @@ pub fn paint_star(
     fill_color: Color32,
     empty_color: Color32,
 ) {
-    let mut pts = Vec::with_capacity(10);
-    let inner_r = radius * 0.42;
-    for i in 0..10 {
-        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * (std::f32::consts::PI / 5.0);
-        let r = if i % 2 == 0 { radius } else { inner_r };
-        pts.push(pos2(center.x + r * angle.cos(), center.y + r * angle.sin()));
-    }
+    let pts = star_points(center, radius, radius * 0.42);
 
-    // Triangulate star around center so concave polygon fills crisply in egui
-    let fill_tri = |p: &Painter, a: Pos2, b: Pos2, col: Color32| {
-        p.add(Shape::convex_polygon(vec![center, a, b], col, Stroke::NONE));
-    };
-
+    // Single triangulated mesh fan instead of 10 individual convex_polygon heap allocations.
     if fill_state >= 2 {
-        for i in 0..10 {
-            fill_tri(painter, pts[i], pts[(i + 1) % 10], fill_color);
-        }
+        paint_star_fan(painter, center, &pts, 0, 10, fill_color);
     } else if fill_state == 1 {
         // Left half of the 5-pointed star: vertices 5..=9 -> 0
-        for i in 5..10 {
-            fill_tri(painter, pts[i], pts[(i + 1) % 10], fill_color);
-        }
+        paint_star_fan(painter, center, &pts, 5, 5, fill_color);
     }
 
     let stroke_col = if fill_state > 0 { fill_color } else { empty_color };
-    let mut outline = pts;
-    outline.push(outline[0]);
-    painter.add(Shape::line(outline, Stroke::new(1.0, stroke_col)));
+    painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(1.0, stroke_col)));
 }
 
 /// Paints a compact read-only row of 5 vector stars for a half-star rating (`0..=10`).

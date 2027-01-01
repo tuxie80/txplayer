@@ -30,15 +30,16 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     cp "$ROOT/assets/AppIcon.svg" "$OUT/deb/usr/share/icons/hicolor/scalable/apps/txplayer.svg"
     cp "$ROOT/LICENSE" "$OUT/deb/usr/share/doc/txplayer/copyright"
 
+    ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
     INSTALLED_KB="$(du -sk "$OUT/deb/usr" | awk '{print $1}')"
     cat > "$OUT/deb/DEBIAN/control" <<EOF
 Package: txplayer
 Version: ${VER}
 Section: sound
 Priority: optional
-Architecture: amd64
+Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libssl3t64 | libssl3, libxkbcommon0
+Depends: libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libssl3t64 | libssl3, libgl1 | libegl1, libxkbcommon0
 Maintainer: Tuxie <tuxie@tuxie.eu>
 Homepage: https://tuxie.eu/txplayer/
 Description: Native Rust audiophile music player, 88-key visualizer & master library
@@ -48,8 +49,8 @@ Description: Native Rust audiophile music player, 88-key visualizer & master lib
  Blind ABX Lab, and an offline master library database.
 EOF
 
-    dpkg-deb --root-owner-group --build "$OUT/deb" "$OUT/txplayer_${VER}_amd64.deb"
-    printf '%s\n' "$OUT/txplayer_${VER}_amd64.deb"
+    dpkg-deb --root-owner-group --build "$OUT/deb" "$OUT/txplayer_${VER}_${ARCH}.deb"
+    printf '%s\n' "$OUT/txplayer_${VER}_${ARCH}.deb"
 else
     echo "Note: dpkg-deb not found; skipping .deb build and creating portable .tar.gz." >&2
 fi
@@ -75,7 +76,20 @@ install -m 0644 "$DIR/txplayer.png" "$HOME/.local/share/icons/hicolor/256x256/ap
 if [[ -f "$DIR/txplayer.svg" ]]; then
     install -m 0644 "$DIR/txplayer.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/txplayer.svg"
 fi
-sed "s|^Exec=txplayer|Exec=$HOME/.local/bin/txplayer|" "$DIR/txplayer.desktop" > "$HOME/.local/share/applications/txplayer.desktop"
+BIN_PATH="$HOME/.local/bin/txplayer"
+ESCAPED_BIN="${BIN_PATH//\\/\\\\}"
+ESCAPED_BIN="${ESCAPED_BIN//\"/\\\"}"
+ESCAPED_BIN="${ESCAPED_BIN//\$/\\\$}"
+ESCAPED_BIN="${ESCAPED_BIN//\`/\\\`}"
+{
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == Exec=txplayer* ]]; then
+            printf 'Exec="%s"%s\n' "$ESCAPED_BIN" "${line#Exec=txplayer}"
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$DIR/txplayer.desktop"
+} > "$HOME/.local/share/applications/txplayer.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
 fi

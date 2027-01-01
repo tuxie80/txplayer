@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
@@ -24,6 +24,16 @@ pub enum OsMediaCommand {
     Quit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackMetaKey {
+    track_id: u64,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: Option<u64>,
+    cover_path: Option<PathBuf>,
+}
+
 /// Cross-platform OS Media Controls & Now Playing bridge:
 /// - macOS: Control Center / Lock Screen / headphone keys (`MediaPlayer.framework`)
 /// - Windows: System Media Transport Controls (SMTC)
@@ -31,10 +41,11 @@ pub enum OsMediaCommand {
 pub struct OsMediaBridge {
     controls: Option<MediaControls>,
     rx: Receiver<OsMediaCommand>,
-    last_track_key: Option<(u64, String, String)>,
+    last_track_key: Option<TrackMetaKey>,
     last_state: Option<(bool, bool)>, // (loaded, playing)
     last_synced_pos: f64,
     last_synced_at: std::time::Instant,
+    logged_update_err: bool,
 }
 
 impl OsMediaBridge {
@@ -73,11 +84,11 @@ impl OsMediaBridge {
         };
 
         let controls = if session_bus_available {
-            MediaControls::new(config).ok().and_then(|mut mc| {
-                let sender = tx.clone();
-                let wake_ctx = egui_ctx.clone();
-                if mc
-                    .attach(move |event: MediaControlEvent| {
+            match MediaControls::new(config) {
+                Ok(mut mc) => {
+                    let sender = tx.clone();
+                    let wake_ctx = egui_ctx.clone();
+                    match mc.attach(move |event: MediaControlEvent| {
                         let mapped = match event {
                             MediaControlEvent::Play => Some(OsMediaCommand::Play),
                             MediaControlEvent::Pause => Some(OsMediaCommand::Pause),
@@ -106,14 +117,21 @@ impl OsMediaBridge {
                             let _ = sender.send(cmd);
                             wake_ctx.request_repaint();
                         }
-                    })
-                    .is_ok()
-                {
-                    Some(mc)
-                } else {
+                    }) {
+                        Ok(()) => Some(mc),
+                        Err(e) => {
+                            crate::debug_log::warn(format!(
+                                "OS media controls attach failed: {e:?}"
+                            ));
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::debug_log::warn(format!("OS media controls init failed: {e:?}"));
                     None
                 }
-            })
+            }
         } else {
             None
         };
@@ -125,6 +143,7 @@ impl OsMediaBridge {
             last_state: None,
             last_synced_pos: 0.0,
             last_synced_at: std::time::Instant::now(),
+            logged_update_err: false,
         }
     }
 
@@ -141,7 +160,15 @@ impl OsMediaBridge {
         duration: Option<f64>,
         cover_path: Option<&Path>,
     ) {
-        let key = (track_id, title.to_string(), artist.to_string());
+        let valid_duration = duration.filter(|d| d.is_finite() && *d > 0.0);
+        let key = TrackMetaKey {
+            track_id,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration_ms: valid_duration.map(|d| (d.min(1e12) * 1000.0).round() as u64),
+            cover_path: cover_path.map(Path::to_path_buf),
+        };
         if self.last_track_key.as_ref() == Some(&key) {
             return;
         }
@@ -150,18 +177,26 @@ impl OsMediaBridge {
             return;
         };
         let cover_url = cover_path.map(path_to_file_url);
-        let _ = mc.set_metadata(MediaMetadata {
+        if let Err(e) = mc.set_metadata(MediaMetadata {
             title: Some(title),
             artist: Some(artist),
             album: Some(album),
-            duration: duration.filter(|d| *d > 0.0).map(Duration::from_secs_f64),
+            duration: valid_duration.and_then(safe_duration_from_secs),
             cover_url: cover_url.as_deref(),
-        });
+        }) && !self.logged_update_err
+        {
+            self.logged_update_err = true;
+            crate::debug_log::warn(format!("OS media controls metadata update failed: {e:?}"));
+        }
     }
 
     pub fn sync_playback(&mut self, loaded: bool, playing: bool, position_secs: f64) {
         let state = (loaded, playing);
-        let pos = position_secs.max(0.0);
+        let pos = if position_secs.is_finite() && position_secs >= 0.0 {
+            position_secs.min(1e12)
+        } else {
+            0.0
+        };
         // Also resync MPRIS2/SMTC position when the user seeks or every ~2s while playing
         let expected_pos = if playing {
             self.last_synced_pos + self.last_synced_at.elapsed().as_secs_f64()
@@ -181,7 +216,7 @@ impl OsMediaBridge {
         let Some(mc) = &mut self.controls else {
             return;
         };
-        let progress = Some(MediaPosition(Duration::from_secs_f64(pos)));
+        let progress = safe_duration_from_secs(pos).map(MediaPosition);
         let pb = if !loaded {
             MediaPlayback::Stopped
         } else if playing {
@@ -189,14 +224,32 @@ impl OsMediaBridge {
         } else {
             MediaPlayback::Paused { progress }
         };
-        let _ = mc.set_playback(pb);
+        if let Err(e) = mc.set_playback(pb)
+            && !self.logged_update_err
+        {
+            self.logged_update_err = true;
+            crate::debug_log::warn(format!("OS media controls playback update failed: {e:?}"));
+        }
     }
 
     #[cfg(target_os = "linux")]
     pub fn sync_volume(&mut self, volume: f32) {
-        if let Some(mc) = &mut self.controls {
-            let _ = mc.set_volume(volume.clamp(0.0, 1.0) as f64);
+        if let Some(mc) = &mut self.controls
+            && let Err(e) = mc.set_volume(volume.clamp(0.0, 1.0) as f64)
+            && !self.logged_update_err
+        {
+            self.logged_update_err = true;
+            crate::debug_log::warn(format!("OS media controls volume update failed: {e:?}"));
         }
+    }
+}
+
+fn safe_duration_from_secs(secs: f64) -> Option<Duration> {
+    const MAX_SECS: f64 = 1e12;
+    if secs.is_finite() && (0.0..=MAX_SECS).contains(&secs) {
+        Some(Duration::from_secs_f64(secs))
+    } else {
+        None
     }
 }
 
@@ -216,10 +269,37 @@ fn linux_dbus_session_available() -> bool {
 }
 
 /// Formats a filesystem path into a valid RFC 8089 `file://` URL on macOS, Linux, AND Windows
-/// (`C:\foo\bar.jpg` -> `file:///C:/foo/bar.jpg`), percent-encoding spaces and reserved bytes.
+/// (`C:\foo\bar.jpg` -> `file:///C:/foo/bar.jpg`), stripping Windows verbatim prefixes
+/// (`\\?\` and `\\?\UNC\`) and percent-encoding spaces and reserved bytes.
 fn path_to_file_url(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let encoded = percent_encode_file_path(&raw);
+    let raw_lossy = path.to_string_lossy();
+    if let Some(unc_tail) = raw_lossy
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw_lossy.strip_prefix("//?/UNC/"))
+    {
+        let normalized = unc_tail.replace('\\', "/");
+        let encoded = percent_encode_file_path(&normalized);
+        return format!("file://{encoded}");
+    }
+    if let Some(verbatim_tail) = raw_lossy
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw_lossy.strip_prefix("//?/"))
+    {
+        let normalized = verbatim_tail.replace('\\', "/");
+        let encoded = percent_encode_file_path(&normalized);
+        return if encoded.starts_with('/') {
+            format!("file://{encoded}")
+        } else {
+            format!("file:///{encoded}")
+        };
+    }
+    if let Some(unc_tail) = raw_lossy.strip_prefix(r"\\") {
+        let normalized = unc_tail.replace('\\', "/");
+        let encoded = percent_encode_file_path(&normalized);
+        return format!("file://{encoded}");
+    }
+    let normalized = raw_lossy.replace('\\', "/");
+    let encoded = percent_encode_file_path(&normalized);
     if encoded.starts_with('/') {
         format!("file://{encoded}")
     } else {
@@ -256,8 +336,41 @@ mod tests {
             "file:///home/j/My%20Music/Cover%20%231%20%28100%25%29.jpg"
         );
         assert_eq!(
+            path_to_file_url(Path::new("/home/j/Track?v=1#top.jpg")),
+            "file:///home/j/Track%3Fv%3D1%23top.jpg"
+        );
+        assert_eq!(
             path_to_file_url(Path::new(r"C:\Users\j\cover.jpg")),
             "file:///C:/Users/j/cover.jpg"
         );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\C:\Users\j\My Cover #1.jpg")),
+            "file:///C:/Users/j/My%20Cover%20%231.jpg"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\UNC\nas\music\Cover #1.jpg")),
+            "file://nas/music/Cover%20%231.jpg"
+        );
+    }
+
+    #[test]
+    fn sync_playback_does_not_panic_on_non_finite_position() {
+        let (_tx, rx) = unbounded::<OsMediaCommand>();
+        let mut bridge = OsMediaBridge {
+            controls: None,
+            rx,
+            last_track_key: None,
+            last_state: None,
+            last_synced_pos: 0.0,
+            last_synced_at: std::time::Instant::now(),
+            logged_update_err: false,
+        };
+        bridge.sync_metadata(1, "Title", "Artist", "Album", Some(f64::INFINITY), None);
+        bridge.sync_playback(true, true, f64::INFINITY);
+        bridge.sync_playback(true, true, f64::NAN);
+        bridge.sync_playback(true, false, -10.0);
+        assert!(safe_duration_from_secs(f64::INFINITY).is_none());
+        assert!(safe_duration_from_secs(f64::NAN).is_none());
+        assert!(safe_duration_from_secs(-1.0).is_none());
     }
 }

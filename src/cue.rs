@@ -238,9 +238,9 @@ pub fn parse_cue_text(text: &str) -> ParsedCue {
     }
     flush_track(&mut cur_track, &mut entries);
 
-    // Fill end_secs for each entry pointing to the same underlying file
+    // Fill end_secs for each entry pointing to the same underlying file (case-insensitively)
     for i in 0..entries.len() {
-        if i + 1 < entries.len() && entries[i].file == entries[i + 1].file {
+        if i + 1 < entries.len() && entries[i].file.eq_ignore_ascii_case(&entries[i + 1].file) {
             let next_start = entries[i + 1].start_secs;
             if next_start > entries[i].start_secs {
                 entries[i].end_secs = Some(next_start);
@@ -266,6 +266,12 @@ pub fn read_cue_tracks(
     cue_path: &Path,
     cover_dir: &Path,
 ) -> Result<(Vec<Track>, HashSet<PathBuf>)> {
+    const MAX_CUE_BYTES: u64 = 4 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(cue_path)
+        && meta.len() > MAX_CUE_BYTES
+    {
+        anyhow::bail!("CUE sheet exceeds 4 MiB safety limit: {}", cue_path.display());
+    }
     let raw = std::fs::read(cue_path)
         .with_context(|| format!("Reading CUE sheet {}", cue_path.display()))?;
     let text = decode_cue_bytes(&raw);
@@ -452,7 +458,7 @@ fn extract_embedded_flac_cue(path: &Path) -> Option<ParsedCue> {
     let mut vorbis_cue: Option<String> = None;
     let mut binary_cue: Option<Vec<(u32, f64)>> = None;
 
-    loop {
+    for _ in 0..128 {
         let mut hdr = [0u8; 4];
         file.read_exact(&mut hdr).ok()?;
         let is_last = (hdr[0] & 0x80) != 0;
@@ -460,10 +466,15 @@ fn extract_embedded_flac_cue(path: &Path) -> Option<ParsedCue> {
         let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
 
         match block_type {
-            // STREAMINFO (block 0): extract sample rate
+            // STREAMINFO (block 0): extract sample rate into a fixed 34-byte stack buffer
             0 if block_len >= 18 => {
-                let mut buf = vec![0u8; block_len];
-                file.read_exact(&mut buf).ok()?;
+                let mut buf = [0u8; 34];
+                let to_read = block_len.min(buf.len());
+                file.read_exact(&mut buf[..to_read]).ok()?;
+                if block_len > to_read {
+                    file.seek(SeekFrom::Current((block_len - to_read) as i64))
+                        .ok()?;
+                }
                 sample_rate = (((buf[10] as u32) << 12)
                     | ((buf[11] as u32) << 4)
                     | ((buf[12] as u32) >> 4))
@@ -539,22 +550,26 @@ fn find_vorbis_cuesheet_tag(buf: &[u8]) -> Option<String> {
     }
     let vendor_len = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
     let mut pos = 4usize.checked_add(vendor_len)?;
-    if pos + 4 > buf.len() {
-        return None;
-    }
-    let count = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as usize;
-    pos += 4;
+    let count_end = pos.checked_add(4)?;
+    let count_bytes = buf.get(pos..count_end)?;
+    let count = u32::from_le_bytes(count_bytes.try_into().ok()?) as usize;
+    pos = count_end;
     for _ in 0..count.min(1024) {
-        if pos + 4 > buf.len() {
+        let Some(len_end) = pos.checked_add(4) else {
             break;
-        }
-        let clen = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as usize;
-        pos += 4;
-        if pos + clen > buf.len() {
+        };
+        let Some(len_bytes) = buf.get(pos..len_end) else {
             break;
-        }
-        let raw = &buf[pos..pos + clen];
-        pos += clen;
+        };
+        let clen = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
+        pos = len_end;
+        let Some(val_end) = pos.checked_add(clen) else {
+            break;
+        };
+        let Some(raw) = buf.get(pos..val_end) else {
+            break;
+        };
+        pos = val_end;
         if let Some(eq) = raw.iter().position(|&b| b == b'=') {
             let key = &raw[..eq];
             if key.eq_ignore_ascii_case(b"CUESHEET") {
@@ -597,39 +612,71 @@ fn parse_flac_binary_cuesheet(buf: &[u8], sample_rate: u32) -> Option<Vec<(u32, 
         }
         // Lead-out track is numbered 170 (CD) or 255
         if is_audio && track_num > 0 && track_num < 100 {
-            let secs = (offset + idx01_offset) as f64 / sample_rate.max(1) as f64;
+            let secs = offset.saturating_add(idx01_offset) as f64 / sample_rate.max(1) as f64;
             out.push((track_num as u32, secs));
         }
     }
     (!out.is_empty()).then_some(out)
 }
 
+/// Safely resolves a CUE `FILE "..."` reference strictly within `cue_dir`, blocking
+/// `..` directory traversal and absolute/Windows UNC paths (`\\attacker\share\...`)
+/// that would otherwise leak SMB/NTLMv2 credentials on Windows.
 fn resolve_cue_audio_file(cue_dir: &Path, filename: &str) -> Option<PathBuf> {
-    let direct = cue_dir.join(filename);
-    if direct.is_file() {
-        return Some(direct);
+    use std::path::Component;
+
+    let canon_dir = std::fs::canonicalize(cue_dir).ok();
+    let is_contained = |p: &Path| -> bool {
+        if !p.is_file() {
+            return false;
+        }
+        match (&canon_dir, std::fs::canonicalize(p)) {
+            (Some(base), Ok(real)) => real.starts_with(base),
+            _ => true,
+        }
+    };
+
+    // Normalize Windows backslash separators so relative subpaths like `CD1\Album.flac` work safely.
+    let slash_norm = filename.trim().replace('\\', "/");
+    if Path::new(&slash_norm)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
     }
-    // Normalize Windows backslash paths inside CUE sheets on Unix (e.g. `CD1\Album.flac`)
-    let slash_norm = filename.replace('\\', "/");
-    if slash_norm != filename {
-        let normalized = cue_dir.join(&slash_norm);
-        if normalized.is_file() {
-            return Some(normalized);
+    let is_safe_relative = !slash_norm.starts_with('/')
+        && !slash_norm.starts_with("//")
+        && !slash_norm.contains(':')
+        && Path::new(&slash_norm)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+
+    if is_safe_relative {
+        let rel_candidate = cue_dir.join(&slash_norm);
+        if is_contained(&rel_candidate) {
+            return Some(rel_candidate);
         }
     }
-    // Extract bare filename component in case the CUE embedded an absolute or subdirectory Windows path
+
+    // Extract bare filename component in case the CUE embedded an absolute Windows path (e.g. `C:\Rip\Album.flac`)
     let bare_name = slash_norm.rsplit('/').next().unwrap_or(&slash_norm);
-    if bare_name != filename {
-        let bare = cue_dir.join(bare_name);
-        if bare.is_file() {
-            return Some(bare);
-        }
+    if bare_name.is_empty() || bare_name == "." || bare_name == ".." || bare_name.contains(':') {
+        return None;
+    }
+    let bare = cue_dir.join(bare_name);
+    if is_contained(&bare) {
+        return Some(bare);
     }
     // Case-insensitive exact match inside cue_dir (common for Windows-created CUE sheets on Linux/macOS)
     let lower_target = bare_name.to_ascii_lowercase();
     let dir_entries: Vec<PathBuf> = std::fs::read_dir(cue_dir)
         .ok()
-        .map(|it| it.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.path())
+                .filter(|p| is_contained(p))
+                .collect()
+        })
         .unwrap_or_default();
     for p in &dir_entries {
         if p.file_name()
@@ -646,7 +693,7 @@ fn resolve_cue_audio_file(cue_dir: &Path, filename: &str) -> Option<PathBuf> {
         "flac", "dsf", "dff", "wav", "bin", "m4a", "aiff", "aif", "mp3", "ogg", "wv", "ape",
     ] {
         let candidate = cue_dir.join(format!("{stem}.{ext}"));
-        if candidate.is_file() {
+        if is_contained(&candidate) {
             return Some(candidate);
         }
         let wanted = format!("{stem_lower}.{ext}");
@@ -686,7 +733,17 @@ pub fn parse_cue_timestamp(ts: &str) -> Option<f64> {
     let mins: f64 = parts.next()?.parse().ok()?;
     let secs: f64 = parts.next()?.parse().ok()?;
     let frames: f64 = parts.next().unwrap_or("0").parse().ok()?;
-    Some(mins * 60.0 + secs + frames / 75.0)
+    if !(mins.is_finite()
+        && mins >= 0.0
+        && secs.is_finite()
+        && secs >= 0.0
+        && frames.is_finite()
+        && frames >= 0.0)
+    {
+        return None;
+    }
+    let total = mins * 60.0 + secs + frames / 75.0;
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 // Windows-1250 (Central European: Czech, Slovak, Polish, Hungarian, German) 0x80..=0xFF -> Unicode
@@ -795,5 +852,24 @@ FILE "CDImage.flac" WAVE
         let bytes: &[u8] = b"TITLE \"Dvo\xF8\xE1k: Novosv\xECtsk\xE1\"";
         let decoded = decode_cue_bytes(bytes);
         assert_eq!(decoded, "TITLE \"Dvořák: Novosvětská\"");
+    }
+
+    #[test]
+    fn rejects_non_finite_timestamps_and_path_traversal() {
+        assert!(parse_cue_timestamp("inf:00:00").is_none());
+        assert!(parse_cue_timestamp("NaN:00:00").is_none());
+        assert!(parse_cue_timestamp("-01:00:00").is_none());
+        assert!(parse_cue_timestamp("01:-02:00").is_none());
+        assert!((parse_cue_timestamp("01:02:00").unwrap() - 62.0).abs() < 1e-6);
+
+        let dir = std::env::temp_dir().join(format!(
+            "txplayer_cue_traversal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let decoy = dir.join("passwd");
+        std::fs::write(&decoy, b"decoy").unwrap();
+        assert!(resolve_cue_audio_file(&dir, "../../etc/passwd").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

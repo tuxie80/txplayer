@@ -1,5 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{
@@ -100,6 +103,7 @@ pub enum TagWorkerEvent {
         hashes: Result<TrackHashes, String>,
     },
     LookupReady {
+        lookup_gen: u64,
         candidates: Vec<TagCandidate>,
         note: Option<String>,
         updated_hashes: Option<TrackHashes>,
@@ -113,6 +117,14 @@ pub enum TagWorkerEvent {
         disk_written: usize,
         disk_errors: Vec<String>,
     },
+}
+
+struct ActiveWriteGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 pub struct TagEditorState {
@@ -129,10 +141,12 @@ pub struct TagEditorState {
     pub selected_candidate: Option<usize>,
     pub field_pick: FieldPick,
     pub searching: bool,
+    pub lookup_gen: u64,
     pub fetching_cover: bool,
     pub lookup_note: Option<String>,
     pub write_to_file: bool,
     pub saving: bool,
+    active_writes: Arc<AtomicUsize>,
     pub find_text: String,
     pub replace_text: String,
     pub batch_tag_input: String,
@@ -165,10 +179,12 @@ impl TagEditorState {
             selected_candidate: None,
             field_pick: FieldPick::default(),
             searching: false,
+            lookup_gen: 0,
             fetching_cover: false,
             lookup_note: None,
             write_to_file: true,
             saving: false,
+            active_writes: Arc::new(AtomicUsize::new(0)),
             find_text: String::new(),
             replace_text: String::new(),
             batch_tag_input: String::new(),
@@ -230,8 +246,9 @@ impl TagEditorState {
         self.batch_tag_input.clear();
         self.hashing = true;
         self.searching = false;
+        self.lookup_gen = self.lookup_gen.wrapping_add(1);
         self.fetching_cover = false;
-        self.saving = false;
+        self.saving = self.active_disk_writes() > 0;
         self.primary_track = Some(primary.clone());
 
         // Fast 256 KB audio-body hash (<1 ms even on huge Hi-Res FLACs); full SHA-256 + fpcalc run lazily on Hash lookup!
@@ -261,6 +278,8 @@ impl TagEditorState {
             return;
         }
         self.searching = true;
+        self.lookup_gen = self.lookup_gen.wrapping_add(1);
+        let lookup_gen = self.lookup_gen;
         self.lookup_note = None;
         self.candidates.clear();
         self.selected_candidate = None;
@@ -282,6 +301,7 @@ impl TagEditorState {
                 &providers,
             );
             let _ = tx.send(TagWorkerEvent::LookupReady {
+                lookup_gen,
                 candidates,
                 note,
                 updated_hashes,
@@ -361,11 +381,24 @@ impl TagEditorState {
         }
     }
 
+    pub fn active_disk_writes(&self) -> usize {
+        self.active_writes.load(Ordering::Acquire)
+    }
+
+    pub fn wait_for_pending_writes(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.active_writes.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn trigger_save(&mut self, source_tracks: Vec<Track>) {
-        if self.saving || source_tracks.is_empty() {
+        if self.saving || self.active_disk_writes() > 0 || source_tracks.is_empty() {
             return;
         }
         self.saving = true;
+        self.active_writes.fetch_add(1, Ordering::AcqRel);
+        let write_guard = ActiveWriteGuard(Arc::clone(&self.active_writes));
         let batch_mode = source_tracks.len() > 1;
         let form = self.form.clone();
         let write_disk = self.write_to_file;
@@ -374,6 +407,7 @@ impl TagEditorState {
         let tx = self.tx.clone();
 
         thread::spawn(move || {
+            let _write_guard = write_guard;
             let mut updated = Vec::with_capacity(source_tracks.len());
             let mut disk_written = 0usize;
             let mut disk_errors = Vec::new();
@@ -405,13 +439,16 @@ impl TagEditorState {
         source_tracks: Vec<Track>,
         transform: BatchTagTransform,
     ) {
-        if self.saving || source_tracks.is_empty() {
+        if self.saving || self.active_disk_writes() > 0 || source_tracks.is_empty() {
             return;
         }
         self.saving = true;
+        self.active_writes.fetch_add(1, Ordering::AcqRel);
+        let write_guard = ActiveWriteGuard(Arc::clone(&self.active_writes));
         let write_disk = self.write_to_file;
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let _write_guard = write_guard;
             let mut updated = Vec::with_capacity(source_tracks.len());
             let mut disk_written = 0usize;
             let mut disk_errors = Vec::new();
@@ -800,6 +837,7 @@ pub fn show_settings_window(
     vis_sensitivity: &mut f32,
     vis_compute_ms: f32,
     preferred_device: &Option<String>,
+    cached_default_device: &mut Option<String>,
     available_devices: &mut Vec<String>,
     linear_volume: &mut bool,
     acoustid_key: &mut String,
@@ -1250,7 +1288,7 @@ pub fn show_settings_window(
                         .show(ui, |ui| {
                             ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
                                 let is_default = preferred_device.is_none();
-                                let default_label = match default_output_device_name() {
+                                let default_label = match cached_default_device.as_deref() {
                                     Some(name) => format!("System Default ({name})"),
                                     None => "System Default (Auto-follow headphones & Bluetooth)".into(),
                                 };
@@ -1299,6 +1337,7 @@ pub fn show_settings_window(
                         .clicked()
                         {
                             *available_devices = list_output_devices();
+                            *cached_default_device = default_output_device_name();
                             crate::lan_audio::LanDeviceRegistry::global().refresh_async();
                         }
                         let prev_lin = *linear_volume;
@@ -1317,7 +1356,7 @@ pub fn show_settings_window(
                     let active_dev_name = preferred_device
                         .as_deref()
                         .map(crate::lan_audio::display_name_for_device_id)
-                        .or_else(default_output_device_name)
+                        .or_else(|| cached_default_device.clone())
                         .unwrap_or_else(|| "System Default".to_string());
                     ui.add_space(6.0);
                     Frame::new()
@@ -5030,12 +5069,14 @@ fn anchored_popover(
 
 /// Sleek Audio Output Device popover visually anchored directly above the Output button.
 /// Returns `Some(device_choice)` if user selected a device (`None` = System Default).
+#[allow(clippy::too_many_arguments)]
 pub fn show_device_picker_popover(
     context: &egui::Context,
     open: &mut bool,
     anchor_rect: Option<Rect>,
     transport_height: f32,
     preferred_device: &Option<String>,
+    cached_default_device: &mut Option<String>,
     available_devices: &mut Vec<String>,
     palette: &Palette,
 ) -> Option<Option<String>> {
@@ -5120,7 +5161,7 @@ pub fn show_device_picker_popover(
                             .color(palette.faint),
                     );
                     let is_default = preferred_device.is_none();
-                    let default_label = match default_output_device_name() {
+                    let default_label = match cached_default_device.as_deref() {
                         Some(name) => format!("System Default ({name})"),
                         None => "System Default (Auto-follow)".into(),
                     };
@@ -5191,6 +5232,7 @@ pub fn show_device_picker_popover(
                 .clicked()
                 {
                     *available_devices = list_output_devices();
+                    *cached_default_device = default_output_device_name();
                     lan_reg.refresh_async();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

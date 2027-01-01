@@ -323,7 +323,7 @@ pub struct LibraryStats {
     pub top_labels: Vec<(String, usize)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Library {
     #[serde(default = "default_library_id")]
     pub id: u64,
@@ -359,6 +359,25 @@ fn default_library_id() -> u64 {
 
 fn default_library_name() -> String {
     "Main Library".into()
+}
+
+impl Clone for Library {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            tracks: self.tracks.clone(),
+            folders: self.folders.clone(),
+            favorites: self.favorites.clone(),
+            playlists: self.playlists.clone(),
+            collections: self.collections.clone(),
+            saved_views: self.saved_views.clone(),
+            play_history: self.play_history.clone(),
+            album_notes: self.album_notes.clone(),
+            rating_scale: self.rating_scale,
+            id_index: HashMap::new(),
+        }
+    }
 }
 
 impl Default for Library {
@@ -500,14 +519,14 @@ impl Library {
     }
 
     pub fn sort_default(&mut self) {
-        self.tracks.sort_by(|a, b| {
-            a.artist
-                .to_lowercase()
-                .cmp(&b.artist.to_lowercase())
-                .then(a.album.to_lowercase().cmp(&b.album.to_lowercase()))
-                .then(a.disc_number.cmp(&b.disc_number))
-                .then(a.track_number.cmp(&b.track_number))
-                .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        self.tracks.sort_by_cached_key(|t| {
+            (
+                t.artist.to_lowercase(),
+                t.album.to_lowercase(),
+                t.disc_number,
+                t.track_number,
+                t.title.to_lowercase(),
+            )
         });
         self.rebuild_index();
     }
@@ -615,6 +634,25 @@ impl Library {
         missing
     }
 
+    /// Removes only tracks whose on-disk path matches one of `removed_paths` (used by `FolderWatcher`
+    /// for files confirmed deleted from mounted/online folders, without statting offline drives).
+    pub fn remove_tracks_by_paths(&mut self, removed_paths: &[PathBuf]) -> Vec<u64> {
+        if removed_paths.is_empty() {
+            return Vec::new();
+        }
+        let target: HashSet<&Path> = removed_paths.iter().map(PathBuf::as_path).collect();
+        let ids: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|track| target.contains(track.path.as_path()))
+            .map(|track| track.id)
+            .collect();
+        if !ids.is_empty() {
+            self.remove_tracks(&ids);
+        }
+        ids
+    }
+
     pub fn toggle_favorite(&mut self, id: u64) {
         if !self.favorites.remove(&id) {
             self.favorites.insert(id);
@@ -660,9 +698,10 @@ impl Library {
         let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) else {
             return 0;
         };
+        let mut existing: HashSet<u64> = pl.track_ids.iter().copied().collect();
         let mut added = 0;
         for &tid in track_ids {
-            if !pl.track_ids.contains(&tid) {
+            if existing.insert(tid) {
                 pl.track_ids.push(tid);
                 added += 1;
             }
@@ -842,9 +881,10 @@ impl Library {
         let Some(col) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
             return 0;
         };
+        let mut existing: HashSet<u64> = col.track_ids.iter().copied().collect();
         let mut added = 0;
         for &tid in track_ids {
-            if !col.track_ids.contains(&tid) {
+            if existing.insert(tid) {
                 col.track_ids.push(tid);
                 added += 1;
             }
@@ -1281,10 +1321,16 @@ impl Library {
     /// Exports the active library catalog to RFC-4180 CSV for spreadsheets & archival.
     pub fn export_csv(&self, path: &Path) -> std::io::Result<usize> {
         let esc = |s: &str| -> String {
-            if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-                format!("\"{}\"", s.replace('"', "\"\""))
+            let neutralized: std::borrow::Cow<'_, str> =
+                if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                    std::borrow::Cow::Owned(format!("'{s}"))
+                } else {
+                    std::borrow::Cow::Borrowed(s)
+                };
+            if neutralized.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", neutralized.replace('"', "\"\""))
             } else {
-                s.to_string()
+                neutralized.into_owned()
             }
         };
         let mut out = String::from(
@@ -1328,7 +1374,7 @@ impl Library {
                 esc(&t.path.to_string_lossy()),
             ));
         }
-        std::fs::write(path, out)?;
+        crate::platform::atomic_write_bytes(path, out.as_bytes())?;
         Ok(self.tracks.len())
     }
 
@@ -1476,7 +1522,7 @@ impl Library {
             }
             md.push('\n');
         }
-        std::fs::write(path, md)?;
+        crate::platform::atomic_write_bytes(path, md.as_bytes())?;
         Ok(selected.len())
     }
 
@@ -1641,7 +1687,7 @@ impl Library {
             html.push_str("</tbody></table>\n</section>\n");
         }
         html.push_str("</body>\n</html>\n");
-        std::fs::write(path, html)?;
+        crate::platform::atomic_write_bytes(path, html.as_bytes())?;
         Ok(selected.len())
     }
 }
@@ -1724,22 +1770,46 @@ impl Default for LibraryStore {
 
 impl LibraryStore {
     pub fn load() -> Self {
-        let multi_path = data_directory().join("libraries.json");
-        if let Ok(data) = std::fs::read(&multi_path)
-            && let Ok(mut store) = serde_json::from_slice::<LibraryStore>(&data)
-            && !store.libraries.is_empty()
+        Self::load_from_dir(&data_directory())
+    }
+
+    pub(crate) fn load_from_dir(dir: &Path) -> Self {
+        let multi_path = dir.join("libraries.json");
+        let bak_path = dir.join("libraries.json.bak");
+        if multi_path.exists() {
+            match Self::try_load_multi_file(&multi_path) {
+                Ok(store) => return store,
+                Err(err) => {
+                    crate::debug_log::error(format!(
+                        "Failed to load {} ({err}); preserving corrupt file and attempting .bak recovery",
+                        multi_path.display()
+                    ));
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let corrupt_copy = dir.join(format!("libraries.json.corrupt.{ts}"));
+                    let _ = std::fs::copy(&multi_path, &corrupt_copy);
+                    if let Ok(recovered) = Self::try_load_multi_file(&bak_path) {
+                        crate::debug_log::warn(format!(
+                            "Recovered library database from {}",
+                            bak_path.display()
+                        ));
+                        return recovered;
+                    }
+                }
+            }
+        } else if bak_path.exists()
+            && let Ok(recovered) = Self::try_load_multi_file(&bak_path)
         {
-            if !store.libraries.iter().any(|l| l.id == store.active_id) {
-                store.active_id = store.libraries[0].id;
-            }
-            for lib in &mut store.libraries {
-                lib.migrate_ratings_if_needed();
-                lib.rebuild_index();
-            }
-            return store;
+            crate::debug_log::warn(format!(
+                "Primary libraries.json missing; recovered database from {}",
+                bak_path.display()
+            ));
+            return recovered;
         }
         // Migrate legacy single library.json transparently
-        let legacy_path = data_directory().join("library.json");
+        let legacy_path = dir.join("library.json");
         if let Ok(data) = std::fs::read(&legacy_path)
             && let Ok(mut lib) = serde_json::from_slice::<Library>(&data)
         {
@@ -1758,16 +1828,45 @@ impl LibraryStore {
         Self::default()
     }
 
+    fn try_load_multi_file(path: &Path) -> Result<Self, String> {
+        let data = std::fs::read(path).map_err(|e| format!("read error: {e}"))?;
+        let mut store = serde_json::from_slice::<LibraryStore>(&data)
+            .map_err(|e| format!("json parse error: {e}"))?;
+        if store.schema_version > DB_SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported future library schema version {} (max supported: {})",
+                store.schema_version, DB_SCHEMA_VERSION
+            ));
+        }
+        if store.libraries.is_empty() {
+            return Err("empty libraries list".into());
+        }
+        if !store.libraries.iter().any(|l| l.id == store.active_id) {
+            store.active_id = store.libraries[0].id;
+        }
+        for lib in &mut store.libraries {
+            lib.migrate_ratings_if_needed();
+            lib.rebuild_index();
+        }
+        Ok(store)
+    }
+
     pub fn export_backup_json(&self, path: &Path) -> std::io::Result<()> {
         let pretty = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        std::fs::write(path, pretty)
+        crate::platform::atomic_write_bytes(path, &pretty)
     }
 
     pub fn import_backup_json(path: &Path) -> Result<Self, String> {
         let data = std::fs::read(path).map_err(|e| format!("Reading backup failed: {e}"))?;
         let mut store: LibraryStore =
             serde_json::from_slice(&data).map_err(|e| format!("Invalid backup JSON: {e}"))?;
+        if store.schema_version > DB_SCHEMA_VERSION {
+            return Err(format!(
+                "Backup uses newer schema version {} (max supported: {}); please upgrade TxPlayer",
+                store.schema_version, DB_SCHEMA_VERSION
+            ));
+        }
         if store.libraries.is_empty() {
             return Err("Backup contains no libraries".into());
         }
@@ -1782,17 +1881,24 @@ impl LibraryStore {
         Ok(store)
     }
 
-    /// Non-blocking save: enqueues snapshot onto a single coalescing background writer thread
+    /// Non-blocking save: enqueues snapshot onto the single serialized background writer actor
     /// so the 60 Hz UI thread never stalls on JSON serialization or disk I/O mid-playback.
     pub fn save(&self) {
         let tx = background_saver();
-        let _ = tx.send(self.clone());
+        let _ = tx.send(SaveMsg::Async(self.clone()));
     }
 
-    /// Blocking save used during shutdown (`Drop`) to guarantee final state is flushed to disk.
+    /// Blocking save used during shutdown (`Drop`), routed through the exact same writer actor
+    /// so `save()` and `save_sync()` can never race on `libraries.json` / `.bak`.
     pub fn save_sync(&self) {
-        let path = data_directory().join("libraries.json");
-        save_store_to_path(self, &path);
+        let tx = background_saver();
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded::<()>(1);
+        if tx.send(SaveMsg::Flush(self.clone(), ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+        } else {
+            let path = data_directory().join("libraries.json");
+            save_store_to_path(self, &path);
+        }
     }
 
     pub fn active(&self) -> &Library {
@@ -1851,50 +1957,65 @@ impl LibraryStore {
     }
 }
 
-fn background_saver() -> &'static Sender<LibraryStore> {
-    static SAVER: OnceLock<Sender<LibraryStore>> = OnceLock::new();
+enum SaveMsg {
+    Async(LibraryStore),
+    Flush(LibraryStore, Sender<()>),
+}
+
+fn background_saver() -> &'static Sender<SaveMsg> {
+    static SAVER: OnceLock<Sender<SaveMsg>> = OnceLock::new();
     SAVER.get_or_init(|| {
-        let (tx, rx) = unbounded::<LibraryStore>();
+        let (tx, rx) = unbounded::<SaveMsg>();
         let _ = thread::Builder::new()
             .name("txplayer-save".into())
             .spawn(move || {
-                while let Ok(mut latest) = rx.recv() {
-                    // Coalesce bursts (e.g. rapid favorite toggles / scan completions)
-                    while let Ok(newer) = rx.try_recv() {
-                        latest = newer;
+                while let Ok(first) = rx.recv() {
+                    let (mut latest, mut acks) = match first {
+                        SaveMsg::Async(s) => (s, Vec::new()),
+                        SaveMsg::Flush(s, ack) => (s, vec![ack]),
+                    };
+                    // Coalesce bursts (e.g. rapid favorite toggles / scan completions) while
+                    // preserving every synchronous Flush waiter so shutdown blocks until written.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            SaveMsg::Async(s) => latest = s,
+                            SaveMsg::Flush(s, ack) => {
+                                latest = s;
+                                acks.push(ack);
+                            }
+                        }
                     }
                     let path = data_directory().join("libraries.json");
                     save_store_to_path(&latest, &path);
+                    for ack in acks {
+                        let _ = ack.send(());
+                    }
                 }
             });
         tx
     })
 }
 
-/// Cross-platform safe atomic replacement with rolling `.bak` database backup.
-fn save_store_to_path(store: &LibraryStore, path: &Path) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Ok(data) = serde_json::to_vec(store) else {
-        return;
-    };
-    if path.exists() {
-        let bak = path.with_extension("json.bak");
-        let _ = std::fs::copy(path, &bak);
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &data).is_ok() {
-        if std::fs::rename(&tmp, path).is_ok() {
+/// Cross-platform crash-safe atomic replacement with rolling `.bak` database backup.
+pub(crate) fn save_store_to_path(store: &LibraryStore, path: &Path) {
+    let data = match serde_json::to_vec(store) {
+        Ok(d) => d,
+        Err(e) => {
+            crate::debug_log::error(format!("Failed to serialize LibraryStore: {e}"));
             return;
         }
-        // Windows: rename refuses to overwrite an existing destination file — remove then rename,
-        // falling back to direct write if the file is momentarily held by AV/indexer.
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::write(path, &data);
-            let _ = std::fs::remove_file(&tmp);
-        }
+    };
+    if let Ok(prev_bytes) = std::fs::read(path)
+        && !prev_bytes.is_empty()
+    {
+        let bak = path.with_extension("json.bak");
+        let _ = crate::platform::atomic_write_bytes(&bak, &prev_bytes);
+    }
+    if let Err(e) = crate::platform::atomic_write_bytes(path, &data) {
+        crate::debug_log::error(format!(
+            "Failed to persist library database to {}: {e}",
+            path.display()
+        ));
     }
 }
 
@@ -2532,5 +2653,65 @@ mod tests {
         assert_eq!(resolved, tmp.join("data"));
         assert!(resolved.is_dir());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_recovers_from_backup_when_primary_json_is_corrupt() {
+        let dir = std::env::temp_dir().join(format!(
+            "txplayer_bak_recovery_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = LibraryStore::default();
+        store.active_mut().name = "Master Collection".into();
+        let primary = dir.join("libraries.json");
+        save_store_to_path(&store, &primary);
+        // Save a second time so `.bak` contains the valid database snapshot
+        save_store_to_path(&store, &primary);
+        assert!(dir.join("libraries.json.bak").is_file());
+
+        // Corrupt primary JSON as if power failed mid-write
+        std::fs::write(&primary, b"{truncated_corrupt_json").unwrap();
+        let recovered = LibraryStore::load_from_dir(&dir);
+        assert_eq!(recovered.active().name, "Master Collection");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_export_neutralizes_formula_injection_and_store_rejects_future_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "txplayer_csv_schema_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut lib = Library::default();
+        let mut tr = sample_track(1, "/music/test.flac", "=SUM(A1)");
+        tr.artist = "+cmd|' /C calc'!A0".into();
+        tr.album = "@SUM(1+1)".into();
+        lib.upsert(tr);
+
+        let csv_path = dir.join("export.csv");
+        lib.export_csv(&csv_path).unwrap();
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("'=SUM(A1)"));
+        assert!(csv.contains("'+cmd|' /C calc'!A0"));
+        assert!(csv.contains("'@SUM(1+1)"));
+
+        let future_store = LibraryStore {
+            schema_version: DB_SCHEMA_VERSION + 1,
+            ..LibraryStore::default()
+        };
+        let future_path = dir.join("future_libraries.json");
+        let bytes = serde_json::to_vec(&future_store).unwrap();
+        std::fs::write(&future_path, bytes).unwrap();
+        assert!(LibraryStore::try_load_multi_file(&future_path).is_err());
+        assert!(LibraryStore::import_backup_json(&future_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

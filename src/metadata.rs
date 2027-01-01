@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::{CodecParameters, CodecType};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::{MetadataOptions, StandardTagKey, Value};
+use symphonia::core::meta::{Limit, MetadataOptions, StandardTagKey, Value};
 use symphonia::core::probe::Hint;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,7 +190,11 @@ impl Track {
         if trimmed.is_empty() {
             return true;
         }
-        let haystack = self.search_text();
+        let mut haystack: Option<String> = None;
+        let mut contains_plain = |needle: &str| -> bool {
+            let text = haystack.get_or_insert_with(|| self.search_text());
+            text.contains(needle)
+        };
         for tok in trimmed.split_whitespace() {
             let low = tok.to_lowercase();
             if let Some(tag) = low.strip_prefix('#') {
@@ -292,14 +296,14 @@ impl Track {
                         .unwrap_or("")
                         .to_lowercase()
                         .contains(v),
-                    _ => haystack.contains(&low),
+                    _ => contains_plain(&low),
                 };
                 if !matched {
                     return false;
                 }
                 continue;
             }
-            if !haystack.contains(&low) {
+            if !contains_plain(&low) {
                 return false;
             }
         }
@@ -483,13 +487,12 @@ pub fn read_track(path: &Path, cover_directory: &Path) -> Result<Track> {
     if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
         hint.with_extension(extension);
     }
+    let meta_opts = MetadataOptions {
+        limit_metadata_bytes: Limit::Maximum(2 * 1024 * 1024),
+        limit_visual_bytes: Limit::Maximum(8 * 1024 * 1024),
+    };
     let mut probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            source,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
+        .format(&hint, source, &FormatOptions::default(), &meta_opts)
         .context("Reading audio metadata")?;
     let mut tags = Tags::default();
     let mut artwork = None;
@@ -648,13 +651,19 @@ fn read_tags(tags: &[symphonia::core::meta::Tag], output: &mut Tags) {
                 output.rg_track_gain_db = parse_gain_db(&value);
             }
             Some(StandardTagKey::ReplayGainTrackPeak) => {
-                output.rg_track_peak = value.parse::<f32>().ok();
+                output.rg_track_peak = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0);
             }
             Some(StandardTagKey::ReplayGainAlbumGain) => {
                 output.rg_album_gain_db = parse_gain_db(&value);
             }
             Some(StandardTagKey::ReplayGainAlbumPeak) => {
-                output.rg_album_peak = value.parse::<f32>().ok();
+                output.rg_album_peak = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0);
             }
             Some(StandardTagKey::Lyrics) => output.lyrics = Some(value),
             _ => {
@@ -662,18 +671,34 @@ fn read_tags(tags: &[symphonia::core::meta::Tag], output: &mut Tags) {
                 let k = tag.key.to_ascii_uppercase();
                 match k.as_str() {
                     "REPLAYGAIN_TRACK_GAIN" => output.rg_track_gain_db = parse_gain_db(&value),
-                    "REPLAYGAIN_TRACK_PEAK" => output.rg_track_peak = value.parse::<f32>().ok(),
+                    "REPLAYGAIN_TRACK_PEAK" => {
+                        output.rg_track_peak = value
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v >= 0.0);
+                    }
                     "REPLAYGAIN_ALBUM_GAIN" => output.rg_album_gain_db = parse_gain_db(&value),
-                    "REPLAYGAIN_ALBUM_PEAK" => output.rg_album_peak = value.parse::<f32>().ok(),
+                    "REPLAYGAIN_ALBUM_PEAK" => {
+                        output.rg_album_peak = value
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v >= 0.0);
+                    }
                     "R128_TRACK_GAIN" => {
                         // Opus R128 gain is Q7.8 fixed-point (1/256 dB) relative to -23 LUFS (+5 dB to -18 LUFS RG ref)
-                        if let Ok(q) = value.parse::<f32>() {
-                            output.rg_track_gain_db = Some(q / 256.0 + 5.0);
+                        if let Some(q) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                            let db = q / 256.0 + 5.0;
+                            if db.is_finite() {
+                                output.rg_track_gain_db = Some(db);
+                            }
                         }
                     }
                     "R128_ALBUM_GAIN" => {
-                        if let Ok(q) = value.parse::<f32>() {
-                            output.rg_album_gain_db = Some(q / 256.0 + 5.0);
+                        if let Some(q) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                            let db = q / 256.0 + 5.0;
+                            if db.is_finite() {
+                                output.rg_album_gain_db = Some(db);
+                            }
                         }
                     }
                     "LYRICS" | "UNSYNCEDLYRICS" | "USLT" | "SYLT" if output.lyrics.is_none() => {
@@ -761,13 +786,15 @@ fn codec_name(codec: CodecType) -> &'static str {
 }
 
 fn save_cover(directory: &Path, _id: u64, data: &[u8], media_type: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(directory)?;
-    let extension = if media_type.contains("png") {
-        "png"
-    } else if media_type.contains("webp") {
-        "webp"
-    } else {
-        "jpg"
+    let fmt = image::guess_format(data)
+        .map_err(|e| anyhow!("Unsupported or corrupt cover artwork: {e}"))?;
+    let extension = match fmt {
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::WebP => "webp",
+        image::ImageFormat::Jpeg => "jpg",
+        _ if media_type.contains("png") => "png",
+        _ if media_type.contains("webp") => "webp",
+        _ => "jpg",
     };
     // Deduplicate embedded album artwork by content hash so an album of 20 tracks
     // writes 1 shared thumbnail file instead of 20 identical copies.
@@ -776,7 +803,7 @@ fn save_cover(directory: &Path, _id: u64, data: &[u8], media_type: &str) -> Resu
     let content_hash = hasher.finish();
     let path = directory.join(format!("art_{content_hash:016x}.{extension}"));
     if !path.exists() {
-        std::fs::write(&path, data)?;
+        crate::platform::atomic_write_bytes(&path, data)?;
     }
     Ok(path)
 }
@@ -807,10 +834,10 @@ pub fn format_sample_rate(rate: u32) -> String {
 }
 
 pub fn format_duration(seconds: Option<f64>) -> String {
-    let Some(seconds) = seconds else {
+    let Some(seconds) = seconds.filter(|s| s.is_finite() && *s >= 0.0) else {
         return "--:--".into();
     };
-    let total = seconds.max(0.0).round() as u64;
+    let total = seconds.round() as u64;
     if total >= 3600 {
         format!(
             "{}:{:02}:{:02}",
@@ -917,6 +944,41 @@ mod tests {
         assert_eq!(p1, p2);
         let count = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(count, 1);
+        assert!(save_cover(&dir, 1003, b"not_an_image", "image/jpeg").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_non_finite_duration_and_replaygain_values() {
+        assert_eq!(format_duration(Some(f64::INFINITY)), "--:--");
+        assert_eq!(format_duration(Some(f64::NEG_INFINITY)), "--:--");
+        assert_eq!(format_duration(Some(f64::NAN)), "--:--");
+        assert_eq!(format_duration(Some(-12.0)), "--:--");
+        assert_eq!(format_duration(Some(125.0)), "2:05");
+
+        assert!(parse_gain_db("NaN dB").is_none());
+        assert!(parse_gain_db("inf dB").is_none());
+
+        let mut tags = Tags::default();
+        let bad = [
+            symphonia::core::meta::Tag {
+                std_key: Some(StandardTagKey::ReplayGainTrackGain),
+                key: "REPLAYGAIN_TRACK_GAIN".into(),
+                value: Value::String("NaN dB".into()),
+            },
+            symphonia::core::meta::Tag {
+                std_key: Some(StandardTagKey::ReplayGainTrackPeak),
+                key: "REPLAYGAIN_TRACK_PEAK".into(),
+                value: Value::String("-0.5".into()),
+            },
+            symphonia::core::meta::Tag {
+                std_key: None,
+                key: "R128_TRACK_GAIN".into(),
+                value: Value::String("inf".into()),
+            },
+        ];
+        read_tags(&bad, &mut tags);
+        assert!(tags.rg_track_gain_db.is_none());
+        assert!(tags.rg_track_peak.is_none());
     }
 }

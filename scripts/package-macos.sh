@@ -56,7 +56,8 @@ PY
 fi
 
 if command -v codesign >/dev/null; then
-    codesign --force --deep --sign - "$APP" >/dev/null
+    codesign --force --sign - "$APP/Contents/MacOS/TxPlayer" >/dev/null
+    codesign --force --sign - "$APP" >/dev/null
 fi
 
 cp -R "$APP" "$BUILD/dmg/TxPlayer.app"

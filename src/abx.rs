@@ -5,33 +5,59 @@
 
 use rand::Rng;
 
+/// Lanczos approximation to `ln(Gamma(z))` for `z > 0` (~15 digits of precision).
+fn ln_gamma(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = z - 1.0;
+    let mut x = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        x += c / (z + i as f64);
+    }
+    let t = z + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+}
+
 /// Exact two-choice blind ABX upper-tail p-value: probability of scoring at least `correct`
 /// out of `trials` purely by guessing (`p = 0.5`).
+/// Computed in log-space via Lanczos `ln_gamma` so arbitrarily large `trials` never overflow.
 pub fn binomial_p_value(correct: usize, trials: usize) -> f64 {
-    if trials == 0 {
-        return 1.0;
-    }
-    if correct == 0 {
+    if trials == 0 || correct == 0 {
         return 1.0;
     }
     if correct > trials {
         return 0.0;
     }
-    // Compute sum_{k=correct}^{trials} C(trials, k) * 0.5^trials using log-space / iterative ratio
     let n = trials as f64;
-    let inv_pow = 0.5_f64.powi(trials as i32);
-    // Start at C(n, 0) = 1.0 and step up to k = n cleanly (numerically exact for typical ABX n <= 100)
-    let mut c = 1.0_f64;
-    let mut sum = 0.0_f64;
-    for k in 0..=trials {
-        if k >= correct {
-            sum += c * inv_pow;
-        }
-        if k < trials {
-            c *= (n - k as f64) / ((k + 1) as f64);
-        }
+    let ln_n_fact = ln_gamma(n + 1.0);
+    let ln_half_n = -n * std::f64::consts::LN_2;
+
+    // For p = 0.5, log P(X = k) is unimodal with peak at floor(n / 2), so over k in correct..=trials
+    // the maximum term is always at k_peak = correct.max(trials / 2).
+    let k_peak = correct.max(trials / 2) as f64;
+    let max_log = ln_n_fact - ln_gamma(k_peak + 1.0) - ln_gamma(n - k_peak + 1.0) + ln_half_n;
+
+    let mut scaled_sum = 0.0_f64;
+    for k in correct..=trials {
+        let kf = k as f64;
+        let log_pmf = ln_n_fact - ln_gamma(kf + 1.0) - ln_gamma(n - kf + 1.0) + ln_half_n;
+        scaled_sum += (log_pmf - max_log).exp();
     }
-    sum.clamp(0.0, 1.0)
+    let p = (max_log + scaled_sum.ln()).exp();
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Computes exact loudness-matching attenuation (dB <= 0.0) for Track A and Track B
@@ -153,6 +179,21 @@ mod tests {
         // 5/10 = 638/1024 = 0.623046875
         let p5 = binomial_p_value(5, 10);
         assert!((p5 - (638.0 / 1024.0)).abs() < 1e-9, "got {p5}");
+    }
+
+    #[test]
+    fn large_trial_binomial_p_value_never_overflows_to_nan() {
+        // 1050 correct out of 2000 trials (~+2.24 sigma -> p ~ 0.0132)
+        let p = binomial_p_value(1050, 2000);
+        assert!(p.is_finite(), "expected finite p-value, got {p}");
+        assert!(p > 0.0 && p < 1.0, "expected p in (0, 1), got {p}");
+        assert!((p - 0.013_19).abs() < 0.002, "unexpected p-value {p}");
+
+        // Extreme tail & trivial cases at large N
+        let p_extreme = binomial_p_value(2000, 2000);
+        assert!(p_extreme.is_finite() && (0.0..=1.0).contains(&p_extreme));
+        let p_zero = binomial_p_value(0, 2000);
+        assert_eq!(p_zero, 1.0);
     }
 
     #[test]

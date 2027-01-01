@@ -1,39 +1,183 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crossbeam_channel::{Receiver, Sender};
 
 use crate::plugins::{
-    DitherMode, DspConfig, EQ_FREQS_HZ, IrPreset, MAX_PARAMETRIC_BANDS, ParametricBand,
-    ParametricFilterKind,
+    ConcertTuning, DitherMode, DspConfig, EQ_FREQS_HZ, IrPreset, MAX_PARAMETRIC_BANDS,
+    ParametricBand, ParametricFilterKind,
 };
+
+/// Upper bound on custom `.wav` impulse response file size (32 MiB) to prevent OOM on malformed files.
+const MAX_IR_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Zero-allocation, `Copy`-only POD snapshot of real-time DSP parameters read on the audio thread.
+/// Strings and `PathBuf`s are intentionally excluded so `try_snapshot` never invokes `malloc`/`free`.
+#[derive(Clone, Copy)]
+struct DspPodSnapshot {
+    enabled: bool,
+    eq_enabled: bool,
+    peq_enabled: bool,
+    crossfeed_enabled: bool,
+    soft_limiter: bool,
+    dither: DitherMode,
+    balance: f32,
+    mono_fold: bool,
+    invert_polarity: bool,
+    swap_channels: bool,
+    pitch_semitones: f32,
+    concert_tuning: ConcertTuning,
+    preserve_pitch: bool,
+    playback_speed_hint: f32,
+    ir_enabled: bool,
+    ir_preset: IrPreset,
+    ir_mix: f32,
+    ir_gain_db: f32,
+    ir_gen: u64,
+    preamp_db: f32,
+    peq_preamp_db: f32,
+    crossfeed_amount: f32,
+    crossfeed_cutoff_hz: f32,
+    eq_bands_db: [f32; 10],
+    peq_bands: [ParametricBand; MAX_PARAMETRIC_BANDS],
+    peq_count: usize,
+}
+
+impl DspPodSnapshot {
+    fn from_config(cfg: &DspConfig, ir_gen: u64) -> Self {
+        let mut peq_bands = [ParametricBand::default(); MAX_PARAMETRIC_BANDS];
+        let peq_count = cfg.peq_bands.len().min(MAX_PARAMETRIC_BANDS);
+        for (dst, src) in peq_bands.iter_mut().zip(cfg.peq_bands.iter()).take(peq_count) {
+            *dst = *src;
+        }
+        Self {
+            enabled: cfg.enabled,
+            eq_enabled: cfg.eq_enabled,
+            peq_enabled: cfg.peq_enabled,
+            crossfeed_enabled: cfg.crossfeed_enabled,
+            soft_limiter: cfg.soft_limiter,
+            dither: cfg.dither,
+            balance: cfg.balance,
+            mono_fold: cfg.mono_fold,
+            invert_polarity: cfg.invert_polarity,
+            swap_channels: cfg.swap_channels,
+            pitch_semitones: cfg.pitch_semitones,
+            concert_tuning: cfg.concert_tuning,
+            preserve_pitch: cfg.preserve_pitch,
+            playback_speed_hint: cfg.playback_speed_hint,
+            ir_enabled: cfg.ir_enabled,
+            ir_preset: cfg.ir_preset,
+            ir_mix: cfg.ir_mix,
+            ir_gain_db: cfg.ir_gain_db,
+            ir_gen,
+            preamp_db: cfg.preamp_db,
+            peq_preamp_db: cfg.peq_preamp_db,
+            crossfeed_amount: cfg.crossfeed_amount,
+            crossfeed_cutoff_hz: cfg.crossfeed_cutoff_hz,
+            eq_bands_db: cfg.eq_bands_db,
+            peq_bands,
+            peq_count,
+        }
+    }
+}
+
+enum IrWorkerMsg {
+    Build {
+        ir_gen: u64,
+        sample_rate: f64,
+        ir_spec: Arc<Mutex<(IrPreset, Option<PathBuf>)>>,
+        reply: Sender<(u64, Option<Box<StereoConvolver>>)>,
+    },
+    DropConvolver(Box<StereoConvolver>),
+}
+
+fn ir_worker_tx() -> &'static Sender<IrWorkerMsg> {
+    static TX: OnceLock<Sender<IrWorkerMsg>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::bounded::<IrWorkerMsg>(32);
+        let _ = std::thread::Builder::new()
+            .name("txplayer-ir-worker".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        IrWorkerMsg::Build {
+                            ir_gen,
+                            sample_rate,
+                            ir_spec,
+                            reply,
+                        } => {
+                            let (preset, path) = ir_spec
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or((IrPreset::Off, None));
+                            let built = build_convolver_for_spec(preset, path.as_deref(), sample_rate);
+                            let _ = reply.try_send((ir_gen, built));
+                        }
+                        IrWorkerMsg::DropConvolver(old) => {
+                            drop(old);
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn build_convolver_for_spec(
+    preset: IrPreset,
+    ir_path: Option<&Path>,
+    sample_rate: f64,
+) -> Option<Box<StereoConvolver>> {
+    match preset {
+        IrPreset::Off => None,
+        IrPreset::CustomWav => ir_path
+            .and_then(|p| load_wav_ir(p, sample_rate.round() as u32).ok())
+            .map(|(l, r)| Box::new(StereoConvolver::from_ir(&l, &r))),
+        builtin => build_preset_ir(builtin, sample_rate)
+            .map(|(l, r)| Box::new(StereoConvolver::from_ir(&l, &r))),
+    }
+}
 
 /// Atomic-generation guarded DSP parameter bridge so UI EQ / AutoEQ Parametric / Crossfeed
 /// tweaks reach the real-time audio callback in <10 ms with zero allocations on the audio thread.
 pub struct SharedDspParams {
     generation: AtomicU64,
-    config: Mutex<DspConfig>,
+    ir_gen: AtomicU64,
+    pod: Mutex<DspPodSnapshot>,
+    ir_spec: Arc<Mutex<(IrPreset, Option<PathBuf>)>>,
 }
 
 impl SharedDspParams {
     pub fn new(cfg: &DspConfig) -> Self {
+        let initial_ir_gen = if cfg.ir_preset != IrPreset::Off { 1 } else { 0 };
         Self {
             generation: AtomicU64::new(1),
-            config: Mutex::new(cfg.clone()),
+            ir_gen: AtomicU64::new(initial_ir_gen),
+            pod: Mutex::new(DspPodSnapshot::from_config(cfg, initial_ir_gen)),
+            ir_spec: Arc::new(Mutex::new((cfg.ir_preset, cfg.ir_path.clone()))),
         }
     }
 
     pub fn update(&self, cfg: &DspConfig) {
-        if let Ok(mut guard) = self.config.lock() {
-            *guard = cfg.clone();
+        let mut ir_gen = self.ir_gen.load(Ordering::Acquire);
+        if let Ok(mut spec_guard) = self.ir_spec.lock()
+            && (spec_guard.0 != cfg.ir_preset || spec_guard.1 != cfg.ir_path)
+        {
+            *spec_guard = (cfg.ir_preset, cfg.ir_path.clone());
+            ir_gen = self.ir_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+        if let Ok(mut guard) = self.pod.lock() {
+            *guard = DspPodSnapshot::from_config(cfg, ir_gen);
         }
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    fn try_snapshot(&self) -> Option<(u64, DspConfig)> {
+    fn try_snapshot(&self) -> Option<(u64, DspPodSnapshot)> {
         let generation = self.generation.load(Ordering::Acquire);
-        let guard = self.config.try_lock().ok()?;
-        Some((generation, guard.clone()))
+        let guard = self.pod.try_lock().ok()?;
+        Some((generation, *guard))
     }
 
     pub fn generation(&self) -> u64 {
@@ -320,6 +464,13 @@ fn fft_f64(re: &mut [f64], im: &mut [f64], inverse: bool) {
 /// Pure-Rust `.wav` Impulse Response loader (16/24/32-bit int & 32-bit float PCM, mono or stereo).
 /// Automatically resamples to `target_sr` and caps cleanly to `CONV_MAX_TAPS`.
 pub fn load_wav_ir(path: &Path, target_sr: u32) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Statting IR file: {e}"))?;
+    if meta.len() > MAX_IR_FILE_BYTES {
+        return Err(format!(
+            "IR file exceeds {} MiB limit",
+            MAX_IR_FILE_BYTES / (1024 * 1024)
+        ));
+    }
     let data = std::fs::read(path).map_err(|e| format!("Reading IR file: {e}"))?;
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err("Not a valid RIFF WAVE (.wav) impulse response file".into());
@@ -355,11 +506,13 @@ pub fn load_wav_ir(path: &Path, target_sr: u32) -> Result<(Vec<f64>, Vec<f64>), 
     if channels == 0 || wav_sr < 8_000 {
         return Err("Invalid WAV IR format header".into());
     }
+    if !matches!((fmt_tag, bits_per_sample), (1, 16) | (1, 24) | (1, 32) | (3, 32)) {
+        return Err(format!(
+            "Unsupported WAV IR sample format (tag={fmt_tag}, {bits_per_sample}-bit)"
+        ));
+    }
     let ch = channels as usize;
     let bytes_per_sample = (bits_per_sample / 8) as usize;
-    if bytes_per_sample == 0 {
-        return Err("Unsupported WAV IR bit depth".into());
-    }
     let frame_bytes = ch * bytes_per_sample;
     let total_frames = raw.len() / frame_bytes;
     if total_frames == 0 {
@@ -384,7 +537,7 @@ pub fn load_wav_ir(path: &Path, target_sr: u32) -> Result<(Vec<f64>, Vec<f64>), 
                 let f = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
                 if f.is_finite() { f as f64 } else { 0.0 }
             }
-            _ => 0.0,
+            _ => unreachable!("WAV IR format validated above"),
         }
     };
 
@@ -428,25 +581,41 @@ pub fn load_wav_ir(path: &Path, target_sr: u32) -> Result<(Vec<f64>, Vec<f64>), 
     Ok((ir_l, ir_r))
 }
 
+/// Places discrete reference-rate (`44.1 kHz`) FIR tap delays cleanly at the active sample rate
+/// via linear fractional-delay interpolation so tonal frequency curves remain consistent from
+/// `44.1 kHz` through `384 kHz` while preserving exact unity DC gain.
+fn scale_ref_fir_taps(ref_taps: &[f64], sr: f64) -> Vec<f64> {
+    const REF_SR: f64 = 44_100.0;
+    let ratio = (sr.max(8_000.0) / REF_SR).clamp(0.18, 16.0);
+    let max_idx = ((ref_taps.len().saturating_sub(1) as f64) * ratio).ceil() as usize;
+    let len = (max_idx + 2).clamp(16, CONV_MAX_TAPS);
+    let mut h = vec![0.0_f64; len];
+    for (k, &coeff) in ref_taps.iter().enumerate() {
+        let pos = (k as f64) * ratio;
+        let idx = pos.floor() as usize;
+        let frac = pos - idx as f64;
+        if idx < len {
+            h[idx] += coeff * (1.0 - frac);
+        }
+        if frac > 1e-12 && idx + 1 < len {
+            h[idx + 1] += coeff * frac;
+        }
+    }
+    h
+}
+
 /// Generates built-in studio/acoustic stereo impulse responses for instant 1-click convolution.
 fn build_preset_ir(preset: IrPreset, sr: f64) -> Option<(Vec<f64>, Vec<f64>)> {
     match preset {
         IrPreset::Off | IrPreset::CustomWav => None,
         IrPreset::LinearWarmth => {
-            // Subtle warm analog transformer/console FIR (16 taps, smooth HF roll & slight 2nd-tap body)
-            let mut h = vec![0.0_f64; 16];
-            h[0] = 0.86;
-            h[1] = 0.14;
-            h[2] = -0.025;
-            h[3] = 0.025;
+            // Subtle warm analog transformer/console FIR (scaled relative to 44.1 kHz reference)
+            let h = scale_ref_fir_taps(&[0.86, 0.14, -0.025, 0.025], sr);
             Some((h.clone(), h))
         }
         IrPreset::StudioAir => {
-            // Crisp mastering presence/air FIR (high-frequency micro-lift)
-            let mut h = vec![0.0_f64; 16];
-            h[0] = 1.06;
-            h[1] = -0.05;
-            h[2] = -0.01;
+            // Crisp mastering presence/air FIR (scaled relative to 44.1 kHz reference)
+            let h = scale_ref_fir_taps(&[1.06, -0.05, -0.01], sr);
             Some((h.clone(), h))
         }
         IrPreset::ChamberRoom => {
@@ -687,7 +856,10 @@ pub struct RealtimeDsp {
     ir_enabled: bool,
     ir_mix: f64,
     ir_gain: f64,
-    loaded_ir_key: (IrPreset, Option<std::path::PathBuf>),
+    requested_ir_gen: u64,
+    ir_spec: Arc<Mutex<(IrPreset, Option<PathBuf>)>>,
+    ir_res_tx: Sender<(u64, Option<Box<StereoConvolver>>)>,
+    ir_res_rx: Receiver<(u64, Option<Box<StereoConvolver>>)>,
     convolver: Option<Box<StereoConvolver>>,
     pitch_ratio: f64,
     pitch_shifter: Box<StereoPitchShifter>,
@@ -802,7 +974,16 @@ impl RealtimeDsp {
             ir_enabled: false,
             ir_mix: 1.0,
             ir_gain: 1.0,
-            loaded_ir_key: (IrPreset::Off, None),
+            requested_ir_gen: 0,
+            ir_spec: Arc::clone(&shared.ir_spec),
+            ir_res_tx: {
+                let (tx, _rx) = crossbeam_channel::bounded(2);
+                tx
+            },
+            ir_res_rx: {
+                let (_tx, rx) = crossbeam_channel::bounded(2);
+                rx
+            },
             convolver: None,
             pitch_ratio: 1.0,
             pitch_shifter: Box::new(StereoPitchShifter::new(sr)),
@@ -822,11 +1003,28 @@ impl RealtimeDsp {
             peq_l: [Biquad::default(); MAX_PARAMETRIC_BANDS],
             peq_r: [Biquad::default(); MAX_PARAMETRIC_BANDS],
         };
+        let (ir_res_tx, ir_res_rx) = crossbeam_channel::bounded(2);
+        dsp.ir_res_tx = ir_res_tx;
+        dsp.ir_res_rx = ir_res_rx;
+        // Build initial convolver synchronously here (off the RT callback thread during stream setup)
+        // so playback starts with the configured IR immediately active.
+        if let Ok(spec_guard) = shared.ir_spec.lock() {
+            let init_ir_gen = shared.ir_gen.load(Ordering::Acquire);
+            dsp.requested_ir_gen = init_ir_gen;
+            dsp.convolver =
+                build_convolver_for_spec(spec_guard.0, spec_guard.1.as_deref(), dsp.sample_rate);
+        }
         dsp.sync(shared);
         dsp
     }
 
     pub fn sync(&mut self, shared: &SharedDspParams) {
+        // Always drain any background-built convolver without allocating or blocking.
+        while let Ok((_gen, built)) = self.ir_res_rx.try_recv() {
+            if let Some(old) = std::mem::replace(&mut self.convolver, built) {
+                let _ = ir_worker_tx().try_send(IrWorkerMsg::DropConvolver(old));
+            }
+        }
         if shared.generation() == self.last_gen {
             return;
         }
@@ -874,19 +1072,22 @@ impl RealtimeDsp {
         self.ir_enabled = snap.ir_enabled && snap.ir_preset != IrPreset::Off;
         self.ir_mix = (snap.ir_mix as f64).clamp(0.0, 1.0);
         self.ir_gain = 10.0_f64.powf((snap.ir_gain_db as f64).clamp(-12.0, 6.0) / 20.0);
-        let new_ir_key = (snap.ir_preset, snap.ir_path.clone());
-        if new_ir_key != self.loaded_ir_key {
-            self.loaded_ir_key = new_ir_key;
-            self.convolver = match snap.ir_preset {
-                IrPreset::Off => None,
-                IrPreset::CustomWav => snap
-                    .ir_path
-                    .as_deref()
-                    .and_then(|p| load_wav_ir(p, self.sample_rate.round() as u32).ok())
-                    .map(|(l, r)| Box::new(StereoConvolver::from_ir(&l, &r))),
-                builtin => build_preset_ir(builtin, self.sample_rate)
-                    .map(|(l, r)| Box::new(StereoConvolver::from_ir(&l, &r))),
-            };
+        if snap.ir_gen != self.requested_ir_gen {
+            self.requested_ir_gen = snap.ir_gen;
+            if snap.ir_preset == IrPreset::Off {
+                if let Some(old) = self.convolver.take() {
+                    let _ = ir_worker_tx().try_send(IrWorkerMsg::DropConvolver(old));
+                }
+            } else {
+                // Offload WAV file I/O, resampling, Box<StereoConvolver> alloc, and 64x FFTs
+                // to the dedicated background IR worker thread (zero RT allocation/blocking!).
+                let _ = ir_worker_tx().try_send(IrWorkerMsg::Build {
+                    ir_gen: snap.ir_gen,
+                    sample_rate: self.sample_rate,
+                    ir_spec: Arc::clone(&self.ir_spec),
+                    reply: self.ir_res_tx.clone(),
+                });
+            }
         }
 
         self.preamp_gain = 10.0_f64.powf(snap.preamp_db.clamp(-12.0, 12.0) as f64 / 20.0);
@@ -904,7 +1105,7 @@ impl RealtimeDsp {
         }
 
         // Parametric EQ / AutoEQ headphone correction bank (up to 16 bands)
-        let count = snap.peq_bands.len().min(MAX_PARAMETRIC_BANDS);
+        let count = snap.peq_count.min(MAX_PARAMETRIC_BANDS);
         self.peq_active_count = count;
         for i in 0..MAX_PARAMETRIC_BANDS {
             if i < count {
@@ -1279,5 +1480,103 @@ mod tests {
             p880 > p440 * 10.0 && p880 > 200.0,
             "Expected strong 880 Hz octave shift (p880={p880:.1}, p440={p440:.1})"
         );
+    }
+
+    #[test]
+    fn load_wav_ir_rejects_unsupported_format_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "txplayer_dsp_ir_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Unsupported 8-bit PCM WAV must return Err (never silently zero-fill)
+        let bad_wav = dir.join("unsupported_8bit.wav");
+        let mut bytes = Vec::new();
+        let data_sz = 16u32;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_sz).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&96_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes()); // 8-bit (unsupported)
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_sz.to_le_bytes());
+        bytes.extend_from_slice(&[128u8; 16]);
+        std::fs::write(&bad_wav, &bytes).unwrap();
+        let err = load_wav_ir(&bad_wav, 48_000).unwrap_err();
+        assert!(
+            err.contains("Unsupported WAV IR sample format"),
+            "unexpected error: {err}"
+        );
+
+        // 2) File exceeding MAX_IR_FILE_BYTES (32 MiB) must be rejected before reading
+        let huge_wav = dir.join("huge.wav");
+        let f = std::fs::File::create(&huge_wav).unwrap();
+        f.set_len(MAX_IR_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let huge_err = load_wav_ir(&huge_wav, 48_000).unwrap_err();
+        assert!(huge_err.contains("limit"), "unexpected huge error: {huge_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realtime_dsp_sync_updates_pod_params_live() {
+        let cfg = DspConfig::default();
+        let shared = SharedDspParams::new(&cfg);
+        let mut dsp = RealtimeDsp::new(48_000, &shared);
+
+        // Initially bypassed
+        assert_eq!(dsp.process_stereo(0.5, -0.25), (0.5, -0.25));
+
+        // Push POD-only update (invert polarity + swap channels, no IR alloc)
+        let updated = DspConfig {
+            enabled: true,
+            eq_enabled: false,
+            soft_limiter: false,
+            invert_polarity: true,
+            swap_channels: true,
+            ..Default::default()
+        };
+        shared.update(&updated);
+        dsp.sync(&shared);
+        let (l, r) = dsp.process_stereo(0.5, -0.25);
+        assert!((l - 0.25).abs() < 1e-5 && (r - (-0.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn preset_ir_scales_consistently_across_sample_rates() {
+        for preset in [IrPreset::LinearWarmth, IrPreset::StudioAir] {
+            let (h44, _) = build_preset_ir(preset, 44_100.0).unwrap();
+            let (h192, _) = build_preset_ir(preset, 192_000.0).unwrap();
+            let dc44: f64 = h44.iter().sum();
+            let dc192: f64 = h192.iter().sum();
+            assert!((dc44 - 1.0).abs() < 1e-9, "{preset:?} 44.1k DC={dc44}");
+            assert!((dc192 - 1.0).abs() < 1e-9, "{preset:?} 192k DC={dc192}");
+
+            // Evaluate |H(12 kHz)| at 44.1 kHz vs 192 kHz — must match closely!
+            let mag_at = |h: &[f64], sr: f64, f: f64| -> f64 {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (k, &v) in h.iter().enumerate() {
+                    let w = TAU * f * k as f64 / sr;
+                    re += v * w.cos();
+                    im -= v * w.sin();
+                }
+                (re * re + im * im).sqrt()
+            };
+            let m44 = mag_at(&h44, 44_100.0, 12_000.0);
+            let m192 = mag_at(&h192, 192_000.0, 12_000.0);
+            assert!(
+                (m44 - m192).abs() < 0.04,
+                "{preset:?} 12 kHz response drifted across sample rates: 44.1k={m44:.4}, 192k={m192:.4}"
+            );
+        }
     }
 }

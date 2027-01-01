@@ -19,6 +19,9 @@ pub const SPECTRUM_BANDS: usize = 64;
 const SCOPE_SAMPLES: usize = 512;
 const GONIO_POINTS: usize = 280;
 const PIANO_ROLL_HISTORY: usize = 92;
+const PIANO_ROLL_ACTIVE_THRESHOLD: u8 = 46;
+const PIANO_ROLL_RLE_MAX_DELTA: u8 = 26;
+const PIANO_ROLL_RLE_MAX_RUN: usize = 16;
 const SPECTROGRAM_HISTORY: usize = 96;
 
 const NOTE_NAMES: [&str; 12] = [
@@ -749,6 +752,11 @@ pub struct VisualizerState {
     spectrogram: VecDeque<[u8; SPECTRUM_BANDS]>,
     spectro_accum_dt: f32,
     peak_freq_hz: f32,
+    /// Backing 96x64 RGBA pixel buffer + cached GPU texture for single-quad spectrogram rendering
+    spectrogram_image: egui::ColorImage,
+    spectrogram_tex: Option<egui::TextureHandle>,
+    spectrogram_dirty: bool,
+    spectrogram_palette_key: Option<(Color32, Color32, Color32, Color32)>,
     /// Stereo waveform buffers
     scope_l: Vec<f32>,
     scope_r: Vec<f32>,
@@ -810,6 +818,13 @@ impl VisualizerState {
             spectrogram: VecDeque::with_capacity(SPECTROGRAM_HISTORY + 2),
             spectro_accum_dt: 0.0,
             peak_freq_hz: 0.0,
+            spectrogram_image: egui::ColorImage::filled(
+                [SPECTROGRAM_HISTORY, SPECTRUM_BANDS],
+                Color32::TRANSPARENT,
+            ),
+            spectrogram_tex: None,
+            spectrogram_dirty: true,
+            spectrogram_palette_key: None,
             scope_l: vec![0.0; SCOPE_SAMPLES],
             scope_r: vec![0.0; SCOPE_SAMPLES],
             vu_left: 0.0,
@@ -835,6 +850,7 @@ impl VisualizerState {
         self.spectrum_bands = [0.0; SPECTRUM_BANDS];
         self.spectrum_peaks = [0.0; SPECTRUM_BANDS];
         self.spectrogram.clear();
+        self.spectrogram_dirty = true;
         self.spectro_accum_dt = 0.0;
         self.peak_freq_hz = 0.0;
         self.scope_l.fill(0.0);
@@ -913,6 +929,7 @@ impl VisualizerState {
             }
             self.spectrogram.push_back(col);
         }
+        self.spectrogram_dirty = true;
         self.peak_freq_hz = 440.0;
         self.paused_freeze = true;
     }
@@ -1207,6 +1224,7 @@ impl VisualizerState {
                         self.spectrogram.pop_front();
                     }
                     self.spectrogram.push_back(col);
+                    self.spectrogram_dirty = true;
                 }
             }
         }
@@ -1280,7 +1298,7 @@ impl VisualizerState {
                 self.paint_concert_spectrum(painter, inner, palette, false)
             }
             VisualizerMode::Spectrogram => {
-                self.paint_spectrogram(painter, inner, palette, false)
+                self.paint_spectrogram(ui.ctx(), painter, inner, palette, false)
             }
             VisualizerMode::StereoScope => self.paint_oscilloscope(painter, inner, palette),
             VisualizerMode::MasteringVu => self.paint_vu_compact(painter, inner, palette),
@@ -1331,7 +1349,7 @@ impl VisualizerState {
                 self.paint_concert_spectrum(painter, inner, palette, true);
             }
             VisualizerMode::Spectrogram => {
-                self.paint_spectrogram(painter, inner, palette, true);
+                self.paint_spectrogram(ui.ctx(), painter, inner, palette, true);
             }
             VisualizerMode::StereoScope => {
                 let gonio_w = (inner.height() * 1.15).clamp(100.0, inner.width() * 0.34);
@@ -1446,40 +1464,50 @@ impl VisualizerState {
             );
         }
 
-        // Render scrolling note waterfall rising upward from the keybed (pixel-snapped, crisp)
+        // Render scrolling note waterfall rising upward from the keybed.
+        // Precompute key geometry once in O(K) and vertically run-length merge contiguous
+        // active cells of similar intensity per key column into clean note bars.
         let ppp = painter.pixels_per_point().max(1.0);
         let rows = self.piano_roll.len();
         if rows > 0 {
             let row_h = (roll_rect.height() / PIANO_ROLL_HISTORY as f32).max(1.2);
-            let white_w = roll_rect.width() / 52.0;
-            for (age_idx, frame) in self.piano_roll.iter().rev().enumerate() {
-                let y_bot = snap_px(roll_rect.bottom() - age_idx as f32 * row_h, ppp);
-                let y_top = snap_px((y_bot - row_h - 0.5).max(roll_rect.top()), ppp);
-                if y_bot <= roll_rect.top() {
-                    break;
+            let (key_cx, key_w) = compute_piano_key_geometry(roll_rect, ppp);
+            let mut bars = Vec::with_capacity(16);
+
+            for k in 0..PIANO_KEYS {
+                bars.clear();
+                merge_piano_roll_column_into(
+                    &self.piano_roll,
+                    k,
+                    PIANO_ROLL_RLE_MAX_DELTA,
+                    PIANO_ROLL_RLE_MAX_RUN,
+                    &mut bars,
+                );
+                if bars.is_empty() {
+                    continue;
                 }
-                let fade = 1.0 - (age_idx as f32 / PIANO_ROLL_HISTORY as f32) * 0.72;
-                for (k, &raw) in frame.iter().enumerate() {
-                    if raw < 46 {
-                        continue;
+                let w = key_w[k];
+                let x0 = snap_px(key_cx[k] - w * 0.5, ppp);
+                for bar in &bars {
+                    let y_bot = snap_px(roll_rect.bottom() - bar.start_age as f32 * row_h, ppp);
+                    if y_bot <= roll_rect.top() {
+                        break;
                     }
-                    let energy = raw as f32 / 255.0;
-                    let cx = key_center_x(k, roll_rect);
-                    let w = snap_px(
-                        if is_black_key(21 + k) {
-                            (white_w * 0.56).max(2.0)
-                        } else {
-                            (white_w * 0.78).max(2.5)
-                        },
+                    let y_top = snap_px(
+                        (roll_rect.bottom() - bar.end_age as f32 * row_h - 0.5).max(roll_rect.top()),
                         ppp,
                     );
-                    let x0 = snap_px(cx - w * 0.5, ppp);
+                    let mid_age = (bar.start_age + bar.end_age.saturating_sub(1)) as f32 * 0.5;
+                    let fade = 1.0 - (mid_age / PIANO_ROLL_HISTORY as f32) * 0.72;
+                    let energy = bar.mean_raw as f32 / 255.0;
                     let col = piano_dynamic_color(energy, palette);
-                    let alpha = ((0.35 + energy * 0.65) * fade * 225.0).round().clamp(26.0, 235.0) as u8;
-                    let bar = Rect::from_min_max(pos2(x0, y_top), pos2(x0 + w, y_bot));
+                    let alpha = ((0.35 + energy * 0.65) * fade * 225.0)
+                        .round()
+                        .clamp(26.0, 235.0) as u8;
+                    let rect = Rect::from_min_max(pos2(x0, y_top), pos2(x0 + w, y_bot));
                     painter.rect_filled(
-                        bar,
-                        1.0,
+                        rect,
+                        1.2,
                         Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
                     );
                 }
@@ -1943,9 +1971,54 @@ impl VisualizerState {
         }
     }
 
-    /// Real-time scrolling 2D time-frequency acoustic sonogram (27.5 Hz – 18 kHz).
+    /// Updates the backing 96x64 RGBA spectrogram image only when new slices arrived or the theme changed.
+    /// Returns `true` when the pixel buffer was re-rasterized and needs GPU upload.
+    fn sync_spectrogram_image(&mut self, palette: &Palette) -> bool {
+        let pal_key = (
+            palette.surface,
+            palette.accent_secondary,
+            palette.accent,
+            palette.hires_gold,
+        );
+        if !self.spectrogram_dirty && self.spectrogram_palette_key == Some(pal_key) {
+            return false;
+        }
+
+        let w = SPECTROGRAM_HISTORY;
+        let h = SPECTRUM_BANDS;
+        if self.spectrogram_image.size != [w, h] {
+            self.spectrogram_image = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
+        } else {
+            self.spectrogram_image.pixels.fill(Color32::TRANSPARENT);
+        }
+
+        let hist_len = self.spectrogram.len();
+        let take_n = hist_len.min(w);
+        let start_col = w.saturating_sub(take_n);
+        let skip_hist = hist_len.saturating_sub(take_n);
+
+        for (i, slice) in self.spectrogram.iter().skip(skip_hist).enumerate() {
+            let x = start_col + i;
+            for (b, &raw) in slice.iter().enumerate() {
+                let val = raw as f32 / 255.0;
+                if val < 0.06 {
+                    continue;
+                }
+                let y = (h - 1) - b;
+                self.spectrogram_image.pixels[y * w + x] = spectrogram_heat_color(val, palette);
+            }
+        }
+
+        self.spectrogram_dirty = false;
+        self.spectrogram_palette_key = Some(pal_key);
+        true
+    }
+
+    /// Real-time scrolling 2D time-frequency acoustic sonogram (27.5 Hz – 18 kHz),
+    /// backed by a single cached 96x64 RGBA texture rendered as 1 textured quad.
     fn paint_spectrogram(
-        &self,
+        &mut self,
+        ctx: &egui::Context,
         painter: &egui::Painter,
         inner: Rect,
         palette: &Palette,
@@ -1960,59 +2033,30 @@ impl VisualizerState {
             return;
         }
 
-        let cols = if detailed {
-            SPECTROGRAM_HISTORY
-        } else {
-            40
-        };
-        let rows = if detailed { SPECTRUM_BANDS } else { 24 };
-        let col_w = plot.width() / cols as f32;
-        let row_h = plot.height() / rows as f32;
-        let hist_len = self.spectrogram.len();
-        let take_n = hist_len.min(cols);
-        let start_col = cols.saturating_sub(take_n);
-        let skip_hist = hist_len.saturating_sub(take_n);
-
-        // Acoustic intensity color ramp: silence -> deep accent -> warm accent -> hires gold -> luminous peak
-        let heat_color = |v: f32| -> Color32 {
-            let v = v.clamp(0.0, 1.0);
-            if v < 0.06 {
-                return Color32::TRANSPARENT;
+        let image_updated = self.sync_spectrogram_image(palette);
+        match &mut self.spectrogram_tex {
+            Some(tex) if image_updated => {
+                tex.set(self.spectrogram_image.clone(), egui::TextureOptions::LINEAR);
             }
-            if v < 0.35 {
-                let t = (v - 0.06) / 0.29;
-                let base = lerp_color(palette.surface, palette.accent_secondary, t);
-                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), (40.0 + t * 145.0) as u8)
-            } else if v < 0.72 {
-                let t = (v - 0.35) / 0.37;
-                lerp_color(palette.accent, palette.hires_gold, t)
-            } else {
-                let t = (v - 0.72) / 0.28;
-                lerp_color(palette.hires_gold, Color32::from_rgb(255, 250, 232), t)
-            }
-        };
-
-        for (i, slice) in self.spectrogram.iter().skip(skip_hist).enumerate() {
-            let x0 = plot.left() + (start_col + i) as f32 * col_w;
-            let x1 = (x0 + col_w + 0.6).min(plot.right());
-            for r in 0..rows {
-                let b_idx = if detailed {
-                    r
-                } else {
-                    (r * SPECTRUM_BANDS / rows).min(SPECTRUM_BANDS - 1)
-                };
-                let val = slice[b_idx] as f32 / 255.0;
-                if val < 0.06 {
-                    continue;
-                }
-                let y1 = plot.bottom() - r as f32 * row_h;
-                let y0 = (y1 - row_h - 0.5).max(plot.top());
-                painter.rect_filled(
-                    Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)),
-                    0.0,
-                    heat_color(val),
+            Some(_) => {}
+            None => {
+                let tex = ctx.load_texture(
+                    "txplayer-spectrogram",
+                    self.spectrogram_image.clone(),
+                    egui::TextureOptions::LINEAR,
                 );
+                self.spectrogram_tex = Some(tex);
             }
+        }
+
+        if let Some(tex) = &self.spectrogram_tex {
+            let u_min = if detailed {
+                0.0
+            } else {
+                SPECTROGRAM_HISTORY.saturating_sub(40) as f32 / SPECTROGRAM_HISTORY as f32
+            };
+            let uv = Rect::from_min_max(pos2(u_min, 0.0), pos2(1.0, 1.0));
+            painter.image(tex.id(), plot, uv, Color32::WHITE);
         }
 
         if detailed {
@@ -2403,6 +2447,115 @@ impl LowPass2 {
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
         y
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PianoRollBar {
+    start_age: usize,
+    end_age: usize,
+    mean_raw: u8,
+}
+
+/// Precomputes exact horizontal centers and pixel-snapped bar widths for all 88 piano keys in O(K).
+fn compute_piano_key_geometry(rect: Rect, ppp: f32) -> ([f32; PIANO_KEYS], [f32; PIANO_KEYS]) {
+    let mut cx = [0.0_f32; PIANO_KEYS];
+    let mut width = [0.0_f32; PIANO_KEYS];
+    let white_w = rect.width() / 52.0;
+    let black_bar_w = snap_px((white_w * 0.56).max(2.0), ppp);
+    let white_bar_w = snap_px((white_w * 0.78).max(2.5), ppp);
+    let mut whites_before = 0usize;
+    for (k, (cx_slot, w_slot)) in cx.iter_mut().zip(width.iter_mut()).enumerate() {
+        if is_black_key(21 + k) {
+            *cx_slot = rect.left() + whites_before as f32 * white_w;
+            *w_slot = black_bar_w;
+        } else {
+            *cx_slot = rect.left() + (whites_before as f32 + 0.5) * white_w;
+            *w_slot = white_bar_w;
+            whites_before += 1;
+        }
+    }
+    (cx, width)
+}
+
+/// Vertically run-length merges contiguous active cells (`>= PIANO_ROLL_ACTIVE_THRESHOLD`) for one key column.
+fn merge_piano_roll_column_into(
+    history: &VecDeque<[u8; PIANO_KEYS]>,
+    key: usize,
+    max_intensity_delta: u8,
+    max_run_len: usize,
+    out: &mut Vec<PianoRollBar>,
+) {
+    let max_run = max_run_len.max(1);
+    let mut run_start: Option<usize> = None;
+    let mut run_anchor: u8 = 0;
+    let mut run_sum: u32 = 0;
+    let mut run_count: usize = 0;
+
+    for (age_idx, frame) in history.iter().rev().enumerate() {
+        let raw = frame[key];
+        if raw < PIANO_ROLL_ACTIVE_THRESHOLD {
+            if let Some(start) = run_start.take() {
+                out.push(PianoRollBar {
+                    start_age: start,
+                    end_age: age_idx,
+                    mean_raw: (run_sum / run_count as u32) as u8,
+                });
+                run_sum = 0;
+                run_count = 0;
+            }
+            continue;
+        }
+
+        if let Some(start) = run_start {
+            if raw.abs_diff(run_anchor) <= max_intensity_delta && run_count < max_run {
+                run_sum += raw as u32;
+                run_count += 1;
+            } else {
+                out.push(PianoRollBar {
+                    start_age: start,
+                    end_age: age_idx,
+                    mean_raw: (run_sum / run_count as u32) as u8,
+                });
+                run_start = Some(age_idx);
+                run_anchor = raw;
+                run_sum = raw as u32;
+                run_count = 1;
+            }
+        } else {
+            run_start = Some(age_idx);
+            run_anchor = raw;
+            run_sum = raw as u32;
+            run_count = 1;
+        }
+    }
+
+    if let Some(start) = run_start {
+        out.push(PianoRollBar {
+            start_age: start,
+            end_age: history.len(),
+            mean_raw: (run_sum / run_count as u32) as u8,
+        });
+    }
+}
+
+/// Acoustic intensity color ramp for spectrogram pixels:
+/// silence -> deep accent -> warm accent -> hires gold -> luminous peak.
+fn spectrogram_heat_color(v: f32, palette: &Palette) -> Color32 {
+    let v = v.clamp(0.0, 1.0);
+    if v < 0.06 {
+        return Color32::TRANSPARENT;
+    }
+    if v < 0.35 {
+        let t = (v - 0.06) / 0.29;
+        let base = lerp_color(palette.surface, palette.accent_secondary, t);
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), (40.0 + t * 145.0) as u8)
+    } else if v < 0.72 {
+        let t = (v - 0.35) / 0.37;
+        lerp_color(palette.accent, palette.hires_gold, t)
+    } else {
+        let t = (v - 0.72) / 0.28;
+        lerp_color(palette.hires_gold, Color32::from_rgb(255, 250, 232), t)
     }
 }
 
@@ -2911,5 +3064,110 @@ mod tests {
             "Expected dominant spectrogram peak near 1000 Hz, got {} Hz",
             vis.peak_freq_hz
         );
+    }
+
+    #[test]
+    fn spectrogram_dirty_flag_updates_image_only_on_new_slice_or_theme_change() {
+        let mut vis = VisualizerState::new(VisualizerMode::Spectrogram, true, 1.2);
+        let dark = crate::theme::ThemeId::ObsidianStudio.palette();
+        let light = crate::theme::ThemeId::StudioReference.palette();
+
+        // Initial state is dirty; first sync clears the flag.
+        assert!(vis.spectrogram_dirty);
+        assert!(vis.sync_spectrogram_image(&dark));
+        assert!(!vis.spectrogram_dirty);
+        // Repeated frame with no new slice and same theme must skip re-rasterization.
+        assert!(!vis.sync_spectrogram_image(&dark));
+
+        // Pushing a new slice via update() marks dirty and writes non-transparent pixels.
+        let sr = 48_000_u32;
+        let tap = VisualTap::new();
+        tap.set_sample_rate(sr);
+        tap.set_active(true);
+        let mut l = vec![0.0_f32; FFT_SIZE];
+        let mut r = vec![0.0_f32; FFT_SIZE];
+        for i in 0..FFT_SIZE {
+            let s = 0.6 * (TAU * 880.0 * i as f32 / sr as f32).sin();
+            l[i] = s;
+            r[i] = s;
+        }
+        tap.push_stereo(&l, &r);
+        let cfg = VisualizerPluginConfig::default();
+        vis.update(&tap, 0.03, &cfg, false);
+
+        assert!(vis.spectrogram_dirty);
+        assert!(vis.sync_spectrogram_image(&dark));
+        assert!(!vis.spectrogram_dirty);
+        assert_eq!(vis.spectrogram_image.size, [SPECTROGRAM_HISTORY, SPECTRUM_BANDS]);
+        assert!(
+            vis.spectrogram_image
+                .pixels
+                .iter()
+                .any(|c| *c != Color32::TRANSPARENT),
+            "Synced spectrogram image should contain lit frequency pixels"
+        );
+
+        // No-op on next frame with same theme.
+        assert!(!vis.sync_spectrogram_image(&dark));
+        // Theme change forces re-rasterization even without new audio slices.
+        assert!(vis.sync_spectrogram_image(&light));
+        assert!(!vis.sync_spectrogram_image(&light));
+    }
+
+    #[test]
+    fn piano_roll_rle_merges_contiguous_cells_and_splits_gaps_or_intensity_steps() {
+        let mut history: VecDeque<[u8; PIANO_KEYS]> = VecDeque::new();
+        let key = 39; // C4
+
+        // Push frames oldest -> newest; merge_piano_roll_column_into iterates newest (age 0) -> oldest.
+        // Build desired age sequence (age 0..22):
+        //   age 0..6   : steady 180..185 (6 cells -> 1 bar [0, 6))
+        //   age 6..8   : silent 0, 20    (gap)
+        //   age 8..12  : soft 70..76     (4 cells -> 1 bar [8, 12))
+        //   age 12..15 : loud 230..234   (sharp jump > 26 -> split into 1 bar [12, 15))
+        //   age 15..25 : steady 150 (10 cells, with max_run_len=6 -> splits into [15, 21) and [21, 25))
+        let ages: [u8; 25] = [
+            180, 182, 184, 185, 181, 183, // age 0..6
+            0, 20, // age 6..8 (below threshold 46)
+            70, 72, 74, 76, // age 8..12
+            230, 232, 234, // age 12..15
+            150, 150, 150, 150, 150, 150, 150, 150, 150, 150, // age 15..25
+        ];
+        for &val in ages.iter().rev() {
+            let mut frame = [0u8; PIANO_KEYS];
+            frame[key] = val;
+            history.push_back(frame);
+        }
+
+        let mut bars = Vec::new();
+        merge_piano_roll_column_into(&history, key, 26, 6, &mut bars);
+
+        assert_eq!(bars.len(), 5, "Expected 5 merged RLE bars, got {bars:?}");
+        assert_eq!(bars[0], PianoRollBar { start_age: 0, end_age: 6, mean_raw: 182 });
+        assert_eq!(bars[1], PianoRollBar { start_age: 8, end_age: 12, mean_raw: 73 });
+        assert_eq!(bars[2], PianoRollBar { start_age: 12, end_age: 15, mean_raw: 232 });
+        assert_eq!(bars[3], PianoRollBar { start_age: 15, end_age: 21, mean_raw: 150 });
+        assert_eq!(bars[4], PianoRollBar { start_age: 21, end_age: 25, mean_raw: 150 });
+
+        // Silent key produces 0 bars.
+        bars.clear();
+        merge_piano_roll_column_into(&history, 0, 26, 6, &mut bars);
+        assert!(bars.is_empty());
+    }
+
+    #[test]
+    fn piano_key_geometry_matches_key_center_x_for_all_88_keys() {
+        let rect = Rect::from_min_max(pos2(12.0, 10.0), pos2(1052.0, 150.0));
+        let (cx, w) = compute_piano_key_geometry(rect, 2.0);
+        for k in 0..PIANO_KEYS {
+            let expected = key_center_x(k, rect);
+            assert!(
+                (cx[k] - expected).abs() < 1e-4,
+                "Key {k} center mismatch: precomputed={}, expected={}",
+                cx[k],
+                expected
+            );
+            assert!(w[k] >= 2.0, "Key {k} width should be >= 2.0, got {}", w[k]);
+        }
     }
 }

@@ -114,6 +114,71 @@ pub fn analyze_file(
         }
         return Ok(acc.finish(Some(24)));
     }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
+    {
+        let info = crate::dsd::probe_sacd_iso(path)?;
+        let start_secs = cue_start.unwrap_or(0.0).max(0.0);
+        if info.is_dst_compressed {
+            let (mut dec, _) = crate::dsd::open_sacd_dst_pcm_decoder(path, start_secs, &info)?;
+            let sr = dec.info.pcm_sample_rate;
+            let ch = dec.info.channels.max(1);
+            let max_frames = cue_end
+                .map(|e| ((e - start_secs).max(0.0) * sr as f64).round() as u64)
+                .unwrap_or(u64::MAX);
+            let mut acc = StreamAnalyzer::new(sr, ch);
+            let mut pcm = Vec::with_capacity(4096 * ch);
+            let mut total_frames = 0u64;
+            while total_frames < max_frames {
+                let want = 4096.min((max_frames - total_frames) as usize);
+                let n = dec.read_pcm_frames(want, &mut pcm)?;
+                if n == 0 {
+                    break;
+                }
+                acc.push_interleaved(&pcm, ch);
+                total_frames += n as u64;
+            }
+            if total_frames == 0 {
+                return Err(anyhow!("SACD ISO track contained no decodable audio frames"));
+            }
+            return Ok(acc.finish(Some(24)));
+        }
+        let first = info
+            .tracks
+            .first()
+            .ok_or_else(|| anyhow!("No stereo DSD tracks found in SACD ISO"))?;
+        let total_sectors: u32 = info
+            .tracks
+            .iter()
+            .map(|t| t.length_sectors)
+            .fold(0u32, u32::saturating_add);
+        let mut dec = crate::dsd::SacdIsoPcmDecoder::open_range(path, first.start_lsn, total_sectors)?;
+        let sr = dec.pcm_sample_rate();
+        if start_secs > 0.05 {
+            let _ = dec.seek(start_secs);
+        }
+        let max_frames = cue_end
+            .map(|e| ((e - start_secs).max(0.0) * sr as f64).round() as u64)
+            .unwrap_or(u64::MAX);
+        let mut acc = StreamAnalyzer::new(sr, 2);
+        let mut pcm = Vec::with_capacity(4096 * 2);
+        let mut total_frames = 0u64;
+        while total_frames < max_frames {
+            let want = 4096.min((max_frames - total_frames) as usize);
+            let n = dec.read_pcm_frames(want, &mut pcm)?;
+            if n == 0 {
+                break;
+            }
+            acc.push_interleaved(&pcm, 2);
+            total_frames += n as u64;
+        }
+        if total_frames == 0 {
+            return Err(anyhow!("SACD ISO track contained no decodable audio frames"));
+        }
+        return Ok(acc.finish(Some(24)));
+    }
     if crate::dsd::is_raw_cd_bin(path) {
         let mut dec = crate::dsd::RawCdBinDecoder::open(path, false)?;
         let sr = 44_100_u32;
@@ -189,7 +254,7 @@ pub fn analyze_file(
         .unwrap_or(u64::MAX);
 
     let mut acc = StreamAnalyzer::new(sample_rate, channels);
-    let mut sample_buf: Option<(usize, SampleBuffer<f32>)> = None;
+    let mut sample_buf: Option<(usize, usize, SampleBuffer<f32>)> = None;
     let mut total_frames: u64 = 0;
 
     loop {
@@ -219,10 +284,10 @@ pub fn analyze_file(
         let pkt_ch = spec.channels.count().max(1);
         let cap = audio.capacity();
         let buf = match &mut sample_buf {
-            Some((cur_cap, sb)) if *cur_cap >= cap => sb,
+            Some((cur_cap, cur_ch, sb)) if *cur_cap >= cap && *cur_ch == pkt_ch => sb,
             slot => {
-                *slot = Some((cap, SampleBuffer::<f32>::new(cap as u64, spec)));
-                &mut slot.as_mut().unwrap().1
+                *slot = Some((cap, pkt_ch, SampleBuffer::<f32>::new(cap as u64, spec)));
+                &mut slot.as_mut().unwrap().2
             }
         };
         buf.copy_interleaved_ref(audio);
@@ -301,6 +366,23 @@ impl Biquad64 {
     }
 }
 
+/// ITU-R BS.1770-4 channel weighting factors (standard SMPTE/FLAC channel ordering):
+/// FL/FR/C = 1.0, Ls/Rs/Bl/Br = 1.41, LFE (channel index 3 on >= 6ch layouts) excluded (0.0).
+#[inline(always)]
+fn bs1770_channel_weight(ch_idx: usize, total_ch: usize) -> f64 {
+    if total_ch >= 6 && ch_idx == 3 {
+        // LFE channel is excluded from BS.1770-4 loudness measurement
+        0.0
+    } else if (total_ch == 4 && ch_idx >= 2)
+        || (total_ch == 5 && ch_idx >= 3)
+        || (total_ch >= 6 && (4..8).contains(&ch_idx))
+    {
+        1.41
+    } else {
+        1.0
+    }
+}
+
 struct StreamAnalyzer {
     sample_rate: u32,
     channels: usize,
@@ -311,6 +393,9 @@ struct StreamAnalyzer {
     hist_l: [f64; 4],
     hist_r: [f64; 4],
     hist_count: usize,
+    // 24-bit lower-byte occupancy tracking (distinguishes genuine 24-bit from zero-padded 16-in-24)
+    nonzero_samples: u64,
+    sub16_occupied_samples: u64,
     // Dynamic Range (3-second blocks, per channel)
     dr_block_frames: usize,
     dr_cur_frames: usize,
@@ -322,11 +407,9 @@ struct StreamAnalyzer {
     dr_rms_blocks_r: Vec<f64>,
     dr_peak_blocks_l: Vec<f64>,
     dr_peak_blocks_r: Vec<f64>,
-    // EBU R128 Integrated Loudness (400 ms blocks, 75% overlap -> 100 ms hops)
-    k1_l: Biquad64,
-    k2_l: Biquad64,
-    k1_r: Biquad64,
-    k2_r: Biquad64,
+    // EBU R128 / ITU-R BS.1770-4 Integrated Loudness (400 ms blocks, 75% overlap -> 100 ms hops)
+    k1: Vec<Biquad64>,
+    k2: Vec<Biquad64>,
     hop_frames: usize,
     hop_cur_frames: usize,
     hop_sum_sq: f64,
@@ -353,6 +436,7 @@ impl StreamAnalyzer {
         }
         // Take ~1 FFT every 0.75s so long tracks analyze in well under 1 second
         let fft_stride_frames = ((sample_rate as f64 * 0.75) as usize).max(FFT_SIZE);
+        let init_ch = channels.max(2);
         Self {
             sample_rate,
             channels,
@@ -362,6 +446,8 @@ impl StreamAnalyzer {
             hist_l: [0.0; 4],
             hist_r: [0.0; 4],
             hist_count: 0,
+            nonzero_samples: 0,
+            sub16_occupied_samples: 0,
             dr_block_frames,
             dr_cur_frames: 0,
             dr_sum_sq_l: 0.0,
@@ -372,10 +458,8 @@ impl StreamAnalyzer {
             dr_rms_blocks_r: Vec::new(),
             dr_peak_blocks_l: Vec::new(),
             dr_peak_blocks_r: Vec::new(),
-            k1_l: Biquad64::r128_high_shelf(sr),
-            k2_l: Biquad64::r128_high_pass(sr),
-            k1_r: Biquad64::r128_high_shelf(sr),
-            k2_r: Biquad64::r128_high_pass(sr),
+            k1: vec![Biquad64::r128_high_shelf(sr); init_ch],
+            k2: vec![Biquad64::r128_high_pass(sr); init_ch],
             hop_frames,
             hop_cur_frames: 0,
             hop_sum_sq: 0.0,
@@ -391,11 +475,31 @@ impl StreamAnalyzer {
 
     fn push_interleaved(&mut self, samples: &[f32], pkt_ch: usize) {
         let ch = pkt_ch.max(1);
+        let sr = self.sample_rate as f64;
+        while self.k1.len() < ch {
+            self.k1.push(Biquad64::r128_high_shelf(sr));
+            self.k2.push(Biquad64::r128_high_pass(sr));
+        }
         for frame in samples.chunks_exact(ch) {
             let l = frame[0] as f64;
             let r = if ch >= 2 { frame[1] as f64 } else { l };
             let al = l.abs();
             let ar = r.abs();
+
+            if al > 1e-7 {
+                self.nonzero_samples += 1;
+                let q24 = (l * 8_388_608.0).round() as i64;
+                if (q24 & 0xFF) != 0 {
+                    self.sub16_occupied_samples += 1;
+                }
+            }
+            if ch >= 2 && ar > 1e-7 {
+                self.nonzero_samples += 1;
+                let q24 = (r * 8_388_608.0).round() as i64;
+                if (q24 & 0xFF) != 0 {
+                    self.sub16_occupied_samples += 1;
+                }
+            }
 
             if al > self.sample_peak {
                 self.sample_peak = al;
@@ -436,10 +540,16 @@ impl StreamAnalyzer {
                 self.flush_dr_block();
             }
 
-            // EBU R128 K-weighted 100 ms hop accumulation
-            let kl = self.k2_l.process(self.k1_l.process(l));
-            let kr = self.k2_r.process(self.k1_r.process(r));
-            self.hop_sum_sq += if ch >= 2 { kl * kl + kr * kr } else { kl * kl };
+            // EBU R128 / ITU-R BS.1770-4 multi-channel K-weighted 100 ms hop accumulation
+            let mut frame_k_energy = 0.0_f64;
+            for (ci, &s_f32) in frame.iter().enumerate() {
+                let g = bs1770_channel_weight(ci, ch);
+                if g > 0.0 {
+                    let k = self.k2[ci].process(self.k1[ci].process(s_f32 as f64));
+                    frame_k_energy += g * k * k;
+                }
+            }
+            self.hop_sum_sq += frame_k_energy;
             self.hop_cur_frames += 1;
             if self.hop_cur_frames >= self.hop_frames {
                 self.hop_energies
@@ -646,14 +756,27 @@ impl StreamAnalyzer {
                 )
             }
         } else if is_hires_container {
-            (
-                HiResVerdict::AuthenticHiRes,
-                format!(
-                    "Full {}-bit bandwidth verified to {:.1} kHz",
-                    bit_depth.unwrap_or(24),
-                    bw_hz / 1000.0
-                ),
-            )
+            let has_active_lower_byte = self.nonzero_samples > 0
+                && (self.sub16_occupied_samples as f64 / self.nonzero_samples as f64) >= 0.05;
+            if has_active_lower_byte {
+                (
+                    HiResVerdict::AuthenticHiRes,
+                    format!(
+                        "Full {}-bit bandwidth verified to {:.1} kHz (active lower-byte precision)",
+                        bit_depth.unwrap_or(24),
+                        bw_hz / 1000.0
+                    ),
+                )
+            } else {
+                (
+                    HiResVerdict::SuspectedUpsample,
+                    format!(
+                        "Container is {}-bit/{:.1} kHz, but lower 8 bits are zero-padded (16-bit source in 24-bit container)",
+                        bit_depth.unwrap_or(24),
+                        self.sample_rate as f32 / 1000.0
+                    ),
+                )
+            }
         } else {
             (
                 HiResVerdict::LosslessCdQuality,
@@ -863,5 +986,67 @@ mod tests {
         let up_res = up_acc.finish(Some(24));
         assert_eq!(up_res.verdict, HiResVerdict::SuspectedUpsample);
         assert!(up_res.effective_bandwidth_hz < 22_000.0);
+    }
+
+    #[test]
+    fn rejects_zero_padded_16_in_24_bit_at_48khz() {
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2;
+        let mut padded_acc = StreamAnalyzer::new(sr, 2);
+        let mut buf = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / sr as f64;
+            let raw = 0.4 * (2.0 * PI * 2000.0 * t).sin() + 0.1 * (2.0 * PI * 19_000.0 * t).sin();
+            // Quantize strictly to 16-bit PCM grid (bottom 8 bits of 24-bit integer are all zero)
+            let q16 = (raw * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+            let s = q16 as f32 / 32_768.0;
+            buf.push(s);
+            buf.push(s);
+        }
+        padded_acc.push_interleaved(&buf, 2);
+        let res = padded_acc.finish(Some(24));
+        assert_eq!(res.verdict, HiResVerdict::SuspectedUpsample);
+    }
+
+    #[test]
+    fn bs1770_multichannel_excludes_lfe_and_weights_surrounds() {
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2;
+
+        // 5.1 layout: [FL, FR, C, LFE, Ls, Rs]
+        // Pure LFE signal must contribute zero loudness (-70 LUFS floor)
+        let mut lfe_only = StreamAnalyzer::new(sr, 6);
+        let mut lfe_buf = vec![0.0_f32; frames * 6];
+        for i in 0..frames {
+            let s = (2.0 * PI * 80.0 * i as f64 / sr as f64).sin() as f32 * 0.5;
+            lfe_buf[i * 6 + 3] = s;
+        }
+        lfe_only.push_interleaved(&lfe_buf, 6);
+        let lfe_res = lfe_only.finish(Some(24));
+        assert!(
+            lfe_res.integrated_lufs <= -69.9,
+            "LFE must be excluded from BS.1770-4 loudness, got {} LUFS",
+            lfe_res.integrated_lufs
+        );
+
+        // Equal 1 kHz tone on Ls+Rs should measure ~+1.5 dB louder than on FL+FR (10*log10(1.41) ≈ +1.49 dB)
+        let mut front_acc = StreamAnalyzer::new(sr, 6);
+        let mut surr_acc = StreamAnalyzer::new(sr, 6);
+        let mut front_buf = vec![0.0_f32; frames * 6];
+        let mut surr_buf = vec![0.0_f32; frames * 6];
+        for i in 0..frames {
+            let s = (2.0 * PI * 1000.0 * i as f64 / sr as f64).sin() as f32 * 0.25;
+            front_buf[i * 6] = s;
+            front_buf[i * 6 + 1] = s;
+            surr_buf[i * 6 + 4] = s;
+            surr_buf[i * 6 + 5] = s;
+        }
+        front_acc.push_interleaved(&front_buf, 6);
+        surr_acc.push_interleaved(&surr_buf, 6);
+        let diff = surr_acc.finish(Some(24)).integrated_lufs - front_acc.finish(Some(24)).integrated_lufs;
+        assert!(
+            (diff - 1.492).abs() < 0.1,
+            "Surround 1.41 weight should add ~1.49 LU, got {diff:.3}"
+        );
     }
 }

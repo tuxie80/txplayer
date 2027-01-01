@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -434,6 +435,13 @@ pub fn apply_batch_transform(
     }
 }
 
+const MAX_HASH_CACHE_ENTRIES: usize = 10_000;
+
+fn hash_cache_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Persistent local Hash -> Verified Tags map so previously matched/saved hashes resolve instantly.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HashTagCache {
@@ -445,26 +453,30 @@ impl HashTagCache {
         data_directory().join("tag_hash_cache.json")
     }
 
-    fn load() -> Self {
+    fn load_unlocked() -> Self {
         std::fs::read(Self::path())
             .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self) {
+    fn load() -> Self {
+        let _guard = hash_cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_unlocked()
+    }
+
+    fn save_unlocked(&self) {
         let p = Self::path();
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(data) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(p, data);
+            let _ = crate::platform::atomic_write_bytes(&p, &data);
         }
     }
 }
 
 pub fn record_hash_cache(hashes: &TrackHashes, track: &Track) {
-    let mut cache = HashTagCache::load();
+    let _guard = hash_cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = HashTagCache::load_unlocked();
+    let short_id: String = hashes.audio_sha256.chars().take(16).collect();
     let candidate = TagCandidate {
         source: "Hash Cache".into(),
         score: 100,
@@ -477,16 +489,25 @@ pub fn record_hash_cache(hashes: &TrackHashes, track: &Track) {
         track_number: track.track_number,
         disc_number: track.disc_number,
         duration_secs: track.duration,
-        external_id: Some(hashes.audio_sha256[..16].to_string()),
+        external_id: (!short_id.is_empty()).then_some(short_id),
         artwork_url: None,
     };
+    if cache.by_hash.len() >= MAX_HASH_CACHE_ENTRIES {
+        let to_drop = cache.by_hash.len() - MAX_HASH_CACHE_ENTRIES + 2;
+        let keys: Vec<String> = cache.by_hash.keys().take(to_drop).cloned().collect();
+        for k in keys {
+            cache.by_hash.remove(&k);
+        }
+    }
     if !hashes.file_sha256.is_empty() {
         cache
             .by_hash
             .insert(hashes.file_sha256.clone(), candidate.clone());
     }
-    cache.by_hash.insert(hashes.audio_sha256.clone(), candidate);
-    cache.save();
+    if !hashes.audio_sha256.is_empty() {
+        cache.by_hash.insert(hashes.audio_sha256.clone(), candidate);
+    }
+    cache.save_unlocked();
 }
 
 /// Fast audio-body content hash (reads only 256 KB from middle payload — <1 ms even on 250 MB Hi-Res FLAC).
@@ -494,7 +515,11 @@ pub fn compute_fast_audio_hash(path: &Path, duration_secs: Option<f64>) -> Resul
     let mut audio_file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     let file_len = audio_file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut audio_hasher = Sha256::new();
-    let skip_start = (file_len / 8).min(65536);
+    let skip_start = if file_len > 512 * 1024 {
+        file_len / 2
+    } else {
+        (file_len / 8).min(65_536)
+    };
     use std::io::Seek;
     let _ = audio_file.seek(std::io::SeekFrom::Start(skip_start));
     let mut buf = [0u8; 65536];
@@ -578,17 +603,25 @@ fn is_executable_file(path: &Path) -> bool {
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let direct = dir.join(name);
-        if is_executable_file(&direct) {
-            return Some(direct);
-        }
         #[cfg(target_os = "windows")]
         {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{name}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
+            // Strictly resolve `.exe` binaries on Windows (never `.bat`/`.cmd` via implicit cmd.exe).
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+            if name.to_ascii_lowercase().ends_with(".exe") {
+                let direct = dir.join(name);
+                if direct.is_file() {
+                    return Some(direct);
                 }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let direct = dir.join(name);
+            if is_executable_file(&direct) {
+                return Some(direct);
             }
         }
     }
@@ -623,6 +656,7 @@ fn run_fpcalc(path: &Path) -> Option<(u32, String)> {
     let bin = find_fpcalc()?;
     let out = hidden_command(bin)
         .arg("-json")
+        .arg("--")
         .arg(path)
         .output()
         .ok()?;
@@ -797,19 +831,64 @@ pub fn lookup_online(
     (results, err_summary, computed_full_hashes)
 }
 
+/// Validates an outbound lookup/artwork URL against SSRF (loopback/link-local/non-HTTP)
+/// and CLI option injection (leading `-` or control characters).
+fn validate_external_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(anyhow!("Invalid external URL"));
+    }
+    let parsed = url::Url::parse(trimmed).context("Parsing external URL")?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(anyhow!("Only http(s) URLs are allowed"));
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => {
+            let lower = d.to_ascii_lowercase();
+            if lower == "localhost" || lower.ends_with(".localhost") {
+                return Err(anyhow!("Refusing loopback host in external URL"));
+            }
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_private() {
+                return Err(anyhow!("Refusing private/loopback IP in external URL"));
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return Err(anyhow!("Refusing loopback IPv6 in external URL"));
+            }
+        }
+        None => return Err(anyhow!("External URL missing host")),
+    }
+    Ok(parsed.to_string())
+}
+
 fn curl_get_json(url: &str) -> Result<Value> {
+    let safe_url = validate_external_http_url(url)?;
     let curl = find_curl().ok_or_else(|| anyhow!("curl not found on system"))?;
     let output = hidden_command(curl)
         .args([
             "-sS",
+            "--fail",
             "-L",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-filesize",
+            "8388608",
             "--max-time",
             "10",
             "-H",
-            "User-Agent: TxPlayer/0.2.0 (https://txplayer.local)",
+            "User-Agent: TxPlayer/1.13 (https://tuxie.eu/txplayer)",
             "-H",
             "Accept: application/json",
-            url,
+            "--",
+            &safe_url,
         ])
         .output()
         .context("Running curl for online tag lookup")?;
@@ -1032,24 +1111,49 @@ fn query_acoustid(api_key: &str, duration: u32, fingerprint: &str) -> Result<Vec
 
 /// Downloads a cover artwork image from an online candidate URL into the local cover cache.
 pub fn download_cover_artwork(url: &str, track_id: u64, cover_dir: &Path) -> Result<PathBuf> {
+    let safe_url = validate_external_http_url(url)?;
     std::fs::create_dir_all(cover_dir)?;
     let out_path = cover_dir.join(format!("{track_id:016x}_fetched.jpg"));
+    let tmp_path = crate::platform::unique_temp_path_beside(&out_path, "cover_tmp");
     let curl = find_curl().ok_or_else(|| anyhow!("curl not found on system"))?;
     let output = hidden_command(curl)
-        .args(["-sS", "-L", "--max-time", "12", "-o"])
-        .arg(&out_path)
-        .arg(url)
+        .args([
+            "-sS",
+            "--fail",
+            "-L",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-filesize",
+            "10485760",
+            "--max-time",
+            "12",
+            "-o",
+        ])
+        .arg(&tmp_path)
+        .arg("--")
+        .arg(&safe_url)
         .output()
         .context("Downloading cover artwork")?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(anyhow!("Failed to download artwork"));
     }
-    let meta = std::fs::metadata(&out_path)?;
-    if meta.len() < 128 {
-        let _ = std::fs::remove_file(&out_path);
-        return Err(anyhow!("Downloaded artwork was empty"));
+    let bytes = std::fs::read(&tmp_path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
+    if bytes.len() < 128 || bytes.len() > 10 * 1024 * 1024 {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow!("Downloaded artwork size invalid"));
     }
+    if image::guess_format(&bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow!("Downloaded artwork is not a supported image format"));
+    }
+    crate::platform::atomic_replace_file(&tmp_path, &out_path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
     Ok(out_path)
 }
 
@@ -1106,28 +1210,45 @@ fn build_ffmpeg_metadata_args(track: &Track, clear_empty_optionals: bool) -> Vec
     args
 }
 
-/// Losslessly writes metadata tags directly into the audio file via ffmpeg `-c copy` stream remux.
+/// Losslessly writes metadata tags directly into the audio file via ffmpeg `-c copy` stream remux,
+/// refusing virtual CUE tracks and read-only/unremuxable container formats so monolithic album
+/// images and embedded CUESHEET blocks are never corrupted.
 pub fn write_tags_to_file(track: &Track, clear_empty_optionals: bool) -> Result<()> {
+    if track.cue_start.is_some() || track.cue_end.is_some() {
+        return Err(anyhow!(
+            "Cannot write file tags directly into a CUE/SACD virtual track; edit library metadata or the .cue sheet instead"
+        ));
+    }
+    let ext_lower = track
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        ext_lower.as_str(),
+        "bin" | "iso" | "dsf" | "dff" | "ape" | ""
+    ) {
+        return Err(anyhow!(
+            "Direct file tag writing is not supported for .{ext_lower} containers (changes saved in library only)"
+        ));
+    }
     let ffmpeg = find_ffmpeg().ok_or_else(|| anyhow!("ffmpeg not found on system"))?;
     let ext = track
         .path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("flac");
-    let parent = track
+    let _parent = track
         .path
         .parent()
         .ok_or_else(|| anyhow!("Track has no parent directory"))?;
-    let stem = track
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("track");
-    let tmp_path = parent.join(format!(".{stem}.txplayer_tag_tmp.{ext}"));
+    let tmp_path = crate::platform::unique_temp_path_beside(&track.path, &format!("tag_tmp.{ext}"));
+    let abs_input = std::fs::canonicalize(&track.path).unwrap_or_else(|_| track.path.clone());
 
     let mut cmd = hidden_command(ffmpeg);
     cmd.args(["-y", "-v", "error", "-i"])
-        .arg(&track.path)
+        .arg(&abs_input)
         .args(["-map", "0", "-c", "copy"]);
 
     for arg in build_ffmpeg_metadata_args(track, clear_empty_optionals) {
@@ -1146,22 +1267,13 @@ pub fn write_tags_to_file(track: &Track, clear_empty_optionals: bool) -> Result<
         let _ = std::fs::remove_file(&tmp_path);
         return Err(anyhow!("ffmpeg produced an empty file"));
     }
-    #[cfg(target_os = "windows")]
-    {
-        let backup = parent.join(format!(".{stem}.txplayer_tag_bak.{ext}"));
-        let _ = std::fs::remove_file(&backup);
-        std::fs::rename(&track.path, &backup)
-            .context("Preparing original file replacement")?;
-        if let Err(err) = std::fs::rename(&tmp_path, &track.path) {
-            let _ = std::fs::rename(&backup, &track.path);
-            return Err(err).context("Replacing original file with tagged file");
-        }
-        let _ = std::fs::remove_file(&backup);
+    // Flush written tag temp file to storage before atomic replace so power loss cannot produce 0-byte audio.
+    if let Ok(f) = std::fs::File::open(&tmp_path) {
+        let _ = f.sync_all();
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::rename(&tmp_path, &track.path)
-            .context("Replacing original file with tagged file")?;
+    if let Err(err) = crate::platform::atomic_replace_file(&tmp_path, &track.path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).context("Replacing original file with tagged file");
     }
     Ok(())
 }
@@ -1198,10 +1310,34 @@ fn clean_filename_stem(path: &Path) -> String {
 }
 
 fn escape_lucene(input: &str) -> String {
-    input
-        .chars()
-        .filter(|&c| !matches!(c, '"' | '\\' | '[' | ']' | '{' | '}' | '^' | '~'))
-        .collect()
+    let mut out = String::with_capacity(input.len() + 8);
+    for c in input.chars() {
+        if matches!(
+            c,
+            '+' | '-'
+                | '&'
+                | '|'
+                | '!'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '^'
+                | '"'
+                | '~'
+                | '*'
+                | '?'
+                | ':'
+                | '\\'
+                | '/'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn title_case(s: &str) -> String {
@@ -1537,5 +1673,67 @@ mod tests {
         assert_eq!(t.track_number, Some(4));
         assert_eq!(t.artist, "Glenn Gould");
         assert_eq!(t.title, "goldberg variations bwv 988");
+    }
+
+    #[test]
+    fn write_tags_refuses_cue_virtual_tracks_and_validates_urls() {
+        let cue_track = Track {
+            id: 99,
+            path: PathBuf::from("/music/Album.flac"),
+            title: "Track 1".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            album_artist: None,
+            track_number: Some(1),
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration: Some(180.0),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            codec: "FLAC".into(),
+            nominal_bitrate: None,
+            cover_path: None,
+            cue_start: Some(120.0),
+            cue_end: Some(300.0),
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            lyrics: None,
+            composer: None,
+            conductor: None,
+            orchestra: None,
+            work: None,
+            label: None,
+            catalog_number: None,
+            comment: None,
+            custom_tags: Vec::new(),
+            dr_score: None,
+            integrated_lufs: None,
+            true_peak_dbtp: None,
+            effective_bandwidth_hz: None,
+            authenticity: None,
+            play_count: 0,
+            last_played_at: None,
+            rating: 0,
+            added_at: 0,
+        };
+        assert!(write_tags_to_file(&cue_track, false).is_err());
+
+        assert!(validate_external_http_url("https://musicbrainz.org/ws/2/recording").is_ok());
+        assert!(validate_external_http_url("file:///etc/passwd").is_err());
+        assert!(validate_external_http_url("--output=/tmp/pwn").is_err());
+        assert!(validate_external_http_url("http://127.0.0.1:7878/api/cmd").is_err());
+        assert!(validate_external_http_url("http://169.254.169.254/latest/meta-data").is_err());
+    }
+
+    #[test]
+    fn escape_lucene_escapes_all_special_characters() {
+        assert_eq!(
+            escape_lucene("Sonata: Op.27 (Live) + A/B - [C] & {D} | !^\"~*?\\"),
+            r#"Sonata\: Op.27 \(Live\) \+ A\/B \- \[C\] \& \{D\} \| \!\^\"\~\*\?\\"#
+        );
     }
 }

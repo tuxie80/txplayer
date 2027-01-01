@@ -440,6 +440,7 @@ pub fn parse_autoeq_txt(text: &str, name_hint: &str) -> Result<(String, f32, Vec
             let num = rest
                 .split_whitespace()
                 .next()
+                .map(|s| s.trim_end_matches("DB"))
                 .and_then(|s| s.parse::<f32>().ok());
             if let Some(db) = num {
                 preamp_db = db.clamp(-18.0, 12.0);
@@ -479,15 +480,20 @@ pub fn parse_autoeq_txt(text: &str, name_hint: &str) -> Result<(String, f32, Vec
             let mut freq_hz: Option<f32> = None;
             let mut gain_db: f32 = 0.0;
             let mut q: f32 = 0.707;
+            let parse_with_unit = |raw: &str, suffix: &str| -> Option<f32> {
+                let u = raw.to_ascii_uppercase();
+                let trimmed = u.strip_suffix(suffix).unwrap_or(&u);
+                trimmed.parse::<f32>().ok()
+            };
             while idx < tokens.len() {
                 let tok = tokens[idx].to_ascii_uppercase();
                 if tok == "FC" && idx + 1 < tokens.len() {
-                    if let Ok(v) = tokens[idx + 1].parse::<f32>() {
+                    if let Some(v) = parse_with_unit(tokens[idx + 1], "HZ") {
                         freq_hz = Some(v.clamp(16.0, 22_000.0));
                     }
                     idx += 2;
                 } else if tok == "GAIN" && idx + 1 < tokens.len() {
-                    if let Ok(v) = tokens[idx + 1].parse::<f32>() {
+                    if let Some(v) = parse_with_unit(tokens[idx + 1], "DB") {
                         gain_db = v.clamp(-18.0, 18.0);
                     }
                     idx += 2;
@@ -545,6 +551,10 @@ pub struct DeviceProfile {
     pub crossfeed_enabled: bool,
     #[serde(default)]
     pub crossfeed_preset: CrossfeedPreset,
+    #[serde(default = "default_crossfeed_cutoff")]
+    pub crossfeed_cutoff_hz: f32,
+    #[serde(default = "default_crossfeed")]
+    pub crossfeed_amount: f32,
     #[serde(default)]
     pub dither: DitherMode,
     #[serde(default)]
@@ -555,6 +565,16 @@ pub struct DeviceProfile {
     pub peq_preamp_db: f32,
     #[serde(default)]
     pub peq_bands: Vec<ParametricBand>,
+    #[serde(default)]
+    pub ir_enabled: bool,
+    #[serde(default)]
+    pub ir_preset: IrPreset,
+    #[serde(default)]
+    pub ir_path: Option<PathBuf>,
+    #[serde(default)]
+    pub dsd_dop: bool,
+    #[serde(default)]
+    pub surround_downmix: SurroundDownmixMode,
 }
 
 impl DeviceProfile {
@@ -568,11 +588,18 @@ impl DeviceProfile {
             dsp_enabled: dsp.enabled,
             crossfeed_enabled: dsp.crossfeed_enabled,
             crossfeed_preset: dsp.crossfeed_preset,
+            crossfeed_cutoff_hz: dsp.crossfeed_cutoff_hz,
+            crossfeed_amount: dsp.crossfeed_amount,
             dither: dsp.dither,
             peq_enabled: dsp.peq_enabled,
             peq_profile_name: dsp.peq_profile_name.clone(),
             peq_preamp_db: dsp.peq_preamp_db,
             peq_bands: dsp.peq_bands.clone(),
+            ir_enabled: dsp.ir_enabled,
+            ir_preset: dsp.ir_preset,
+            ir_path: dsp.ir_path.clone(),
+            dsd_dop: dsp.dsd_dop,
+            surround_downmix: dsp.surround_downmix,
         }
     }
 
@@ -584,17 +611,34 @@ impl DeviceProfile {
         dsp.resampler_quality = self.resampler_quality;
         dsp.enabled = self.dsp_enabled;
         dsp.crossfeed_enabled = self.crossfeed_enabled;
+        dsp.crossfeed_preset = self.crossfeed_preset;
         if self.crossfeed_preset != CrossfeedPreset::Custom {
             let (fc, amt) = self.crossfeed_preset.params();
-            dsp.crossfeed_preset = self.crossfeed_preset;
             dsp.crossfeed_cutoff_hz = fc;
             dsp.crossfeed_amount = amt;
+        } else {
+            dsp.crossfeed_cutoff_hz = self.crossfeed_cutoff_hz.clamp(300.0, 2_000.0);
+            dsp.crossfeed_amount = self.crossfeed_amount.clamp(0.0, 1.0);
         }
         dsp.dither = self.dither;
         dsp.peq_enabled = self.peq_enabled;
         dsp.peq_profile_name = self.peq_profile_name.clone();
         dsp.peq_preamp_db = self.peq_preamp_db;
         dsp.peq_bands = self.peq_bands.clone();
+        dsp.ir_enabled = self.ir_enabled;
+        dsp.ir_preset = self.ir_preset;
+        dsp.ir_path = self.ir_path.clone();
+        if self.ir_preset == IrPreset::CustomWav {
+            dsp.ir_name = self
+                .ir_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+        }
+        dsp.dsd_dop = self.dsd_dop;
+        dsp.surround_downmix = self.surround_downmix;
     }
 
     pub fn summary(&self) -> String {
@@ -1319,5 +1363,62 @@ Filter 4: ON HSC Fc 10000 Hz Gain -3.0 dB Q 0.71
         assert!((list[1].position_secs - 420.0).abs() < 1e-6);
         cfg.remove_bookmark(&key, 0);
         assert_eq!(cfg.bookmarks_for(&key).len(), 1);
+    }
+
+    #[test]
+    fn parses_compact_autoeq_units_without_spaces() {
+        let compact = "\
+Preamp: -4.5dB
+Filter 1: ON PK Fc 1000Hz Gain -3.5dB Q 1.41
+Filter 2: ON LSC Fc 85HZ Gain 4.2DB Q 0.71
+";
+        let (name, preamp, bands) = parse_autoeq_txt(compact, "Compact").unwrap();
+        assert_eq!(name, "Compact");
+        assert!((preamp - (-4.5)).abs() < 1e-4);
+        assert_eq!(bands.len(), 2);
+        assert!((bands[0].freq_hz - 1000.0).abs() < 1e-3);
+        assert!((bands[0].gain_db - (-3.5)).abs() < 1e-3);
+        assert!((bands[0].q - 1.41).abs() < 1e-3);
+        assert!((bands[1].freq_hz - 85.0).abs() < 1e-3);
+        assert!((bands[1].gain_db - 4.2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn device_profile_roundtrips_custom_crossfeed_ir_dop_and_surround() {
+        let src = DspConfig {
+            enabled: true,
+            crossfeed_enabled: true,
+            crossfeed_preset: CrossfeedPreset::Custom,
+            crossfeed_cutoff_hz: 550.0,
+            crossfeed_amount: 0.62,
+            ir_enabled: true,
+            ir_preset: IrPreset::CustomWav,
+            ir_path: Some(PathBuf::from("/ir/concert_hall.wav")),
+            dsd_dop: true,
+            surround_downmix: SurroundDownmixMode::DirectPassThrough,
+            ..Default::default()
+        };
+        let prof = DeviceProfile::capture_from(&src);
+        let json = serde_json::to_string(&prof).unwrap();
+        let loaded: DeviceProfile = serde_json::from_str(&json).unwrap();
+
+        let mut dst = DspConfig::default();
+        loaded.apply_to(&mut dst);
+        assert_eq!(dst.crossfeed_preset, CrossfeedPreset::Custom);
+        assert!((dst.crossfeed_cutoff_hz - 550.0).abs() < 1e-4);
+        assert!((dst.crossfeed_amount - 0.62).abs() < 1e-4);
+        assert!(dst.ir_enabled);
+        assert_eq!(dst.ir_preset, IrPreset::CustomWav);
+        assert_eq!(dst.ir_path.as_deref(), Some(std::path::Path::new("/ir/concert_hall.wav")));
+        assert_eq!(dst.ir_name, "concert_hall");
+        assert!(dst.dsd_dop);
+        assert_eq!(dst.surround_downmix, SurroundDownmixMode::DirectPassThrough);
+
+        // Legacy JSON missing new fields still deserializes cleanly with defaults
+        let legacy: DeviceProfile = serde_json::from_str(r#"{"exclusive_mode":true}"#).unwrap();
+        assert!(legacy.exclusive_mode);
+        assert!(!legacy.ir_enabled);
+        assert!(!legacy.dsd_dop);
+        assert_eq!(legacy.surround_downmix, SurroundDownmixMode::ItuStereo);
     }
 }

@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 use rand::Rng;
 
-use crate::lan_audio::effective_lan_ip;
+use crate::lan_audio::{connect_tcp_with_timeout, effective_lan_ip};
 
 pub const AIRPLAY_DEFAULT_PORT: u16 = 5000;
 pub const RAOP_SAMPLE_RATE: u32 = 44_100;
@@ -156,6 +156,7 @@ fn build_raop_sync_packet(rtp_timestamp: u32, first_sync: bool) -> [u8; 20] {
 }
 
 /// Parses `server_port`, `control_port`, and `timing_port` from an RTSP `Transport:` header.
+/// Rejects port `0` as invalid.
 pub fn parse_rtsp_transport_ports(rtsp_response: &str) -> (Option<u16>, Option<u16>, Option<u16>) {
     let mut server_port = None;
     let mut control_port = None;
@@ -167,7 +168,12 @@ pub fn parse_rtsp_transport_ports(rtsp_response: &str) -> (Option<u16>, Option<u
         {
             for part in v.split(';') {
                 if let Some((pk, pv)) = part.trim().split_once('=') {
-                    let port = pv.trim().split('-').next().and_then(|s| s.parse::<u16>().ok());
+                    let port = pv
+                        .trim()
+                        .split('-')
+                        .next()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .filter(|&p| p > 0);
                     match pk.trim().to_ascii_lowercase().as_str() {
                         "server_port" => server_port = port,
                         "control_port" => control_port = port,
@@ -179,6 +185,28 @@ pub fn parse_rtsp_transport_ports(rtsp_response: &str) -> (Option<u16>, Option<u
         }
     }
     (server_port, control_port, timing_port)
+}
+
+fn validate_raop_capabilities_hint(address: &str, capabilities_hint: Option<&str>) -> Result<()> {
+    let Some(hint) = capabilities_hint else {
+        return Ok(());
+    };
+    let trimmed = hint.trim();
+    let body = trimmed.strip_prefix("raop://").unwrap_or(trimmed);
+    for part in body.split(';') {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim().eq_ignore_ascii_case("et")
+        {
+            let et_field = v.trim();
+            let supports_unencrypted = et_field.split(',').any(|tok| tok.trim() == "0");
+            if !et_field.is_empty() && !supports_unencrypted {
+                return Err(anyhow!(
+                    "AirPlay device at {address} requires encrypted AirPlay 2 HAP pairing (et={et_field}); use UPnP/DLNA, Chromecast, or TxLink if supported"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_rtsp_status_code(resp: &str) -> Option<u16> {
@@ -213,6 +241,7 @@ pub struct AirPlayRaopClient {
     active_remote: u32,
     cseq: u32,
     session_id: Option<String>,
+    session_established: bool,
     audio_sock: UdpSocket,
     control_sock: UdpSocket,
     server_audio_addr: SocketAddr,
@@ -230,19 +259,9 @@ pub struct AirPlayRaopClient {
 impl AirPlayRaopClient {
     pub fn connect(address: &str, capabilities_hint: Option<&str>) -> Result<Self> {
         // Warn clearly if mDNS TXT indicates AirPlay 2 encrypted-only (no `0` in `et=`)
-        if let Some(hint) = capabilities_hint
-            && let Some(et_val) = hint.split("et=").nth(1)
-        {
-            let et_field = et_val.split(';').next().unwrap_or("");
-            let supports_unencrypted = et_field.split(',').any(|v| v.trim() == "0");
-            if !et_field.is_empty() && !supports_unencrypted {
-                return Err(anyhow!(
-                    "AirPlay device at {address} requires encrypted AirPlay 2 HAP pairing (et={et_field}); use UPnP/DLNA, Chromecast, or TxLink if supported"
-                ));
-            }
-        }
+        validate_raop_capabilities_hint(address, capabilities_hint)?;
 
-        let rtsp = TcpStream::connect(address)
+        let rtsp = connect_tcp_with_timeout(address, Duration::from_secs(3))
             .with_context(|| format!("Connecting to AirPlay RAOP receiver at {address}"))?;
         let _ = rtsp.set_nodelay(true);
         let _ = rtsp.set_read_timeout(Some(Duration::from_secs(3)));
@@ -280,6 +299,7 @@ impl AirPlayRaopClient {
                 let mut buf = [0u8; 64];
                 while !t_flag.load(Ordering::Relaxed) {
                     if let Ok((n, src)) = timing_sock.recv_from(&mut buf)
+                        && src.ip() == peer_ip
                         && n >= 32
                         && buf[1] == 0xD2
                     {
@@ -310,6 +330,7 @@ impl AirPlayRaopClient {
             active_remote,
             cseq: 0,
             session_id: None,
+            session_established: false,
             audio_sock,
             control_sock,
             server_audio_addr: SocketAddr::new(peer_ip, 6000),
@@ -386,6 +407,7 @@ impl AirPlayRaopClient {
         if rec_code != 200 {
             return Err(anyhow!("AirPlay RAOP RECORD failed (RTSP {rec_code})"));
         }
+        client.session_established = true;
 
         // 5) Unity 0.0 dB receiver volume (TxPlayer handles smooth 64-bit volume in DSP)
         let _ = client.rtsp_request(
@@ -439,22 +461,60 @@ impl AirPlayRaopClient {
         self.rtsp.write_all(&wire)?;
         self.rtsp.flush()?;
 
-        // Read RTSP response headers (terminated by \r\n\r\n)
+        // Read RTSP response headers (terminated by \r\n\r\n), propagating I/O errors
+        const MAX_RTSP_HEADER_BYTES: usize = 8192;
+        const MAX_RTSP_BODY_BYTES: usize = 64 * 1024;
         let mut resp = Vec::with_capacity(512);
         let mut byte = [0u8; 1];
-        while resp.len() < 8192 {
+        let mut found_end = false;
+        while resp.len() < MAX_RTSP_HEADER_BYTES {
             match self.rtsp.read(&mut byte) {
-                Ok(0) => break,
+                Ok(0) => {
+                    return Err(anyhow!(
+                        "AirPlay RTSP peer closed connection before complete response headers"
+                    ));
+                }
                 Ok(_) => {
                     resp.push(byte[0]);
                     if resp.ends_with(b"\r\n\r\n") {
+                        found_end = true;
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("Reading AirPlay RTSP response headers"),
             }
         }
-        Ok(String::from_utf8_lossy(&resp).into_owned())
+        if !found_end {
+            return Err(anyhow!(
+                "AirPlay RTSP response headers exceeded {MAX_RTSP_HEADER_BYTES} bytes"
+            ));
+        }
+
+        let hdr_text = String::from_utf8_lossy(&resp).into_owned();
+        let content_len = hdr_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        if content_len > MAX_RTSP_BODY_BYTES {
+            return Err(anyhow!(
+                "AirPlay RTSP response body ({content_len} bytes) exceeds limit"
+            ));
+        }
+        if content_len > 0 {
+            let mut body_discard = vec![0u8; content_len];
+            self.rtsp
+                .read_exact(&mut body_discard)
+                .context("Draining AirPlay RTSP response body")?;
+        }
+
+        Ok(hdr_text)
     }
 
     /// Streams interleaved stereo `f32` samples as 352-frame verbatim ALAC RTP/UDP packets.
@@ -533,8 +593,11 @@ impl AirPlayRaopClient {
 
     pub fn teardown(&mut self) {
         self.timing_stop.store(true, Ordering::SeqCst);
-        let url = self.rtsp_url.clone();
-        let _ = self.rtsp_request("TEARDOWN", &url, &[], None);
+        if self.session_established {
+            self.session_established = false;
+            let url = self.rtsp_url.clone();
+            let _ = self.rtsp_request("TEARDOWN", &url, &[], None);
+        }
         if let Some(j) = self.timing_join.take() {
             let _ = j.join();
         }
@@ -717,5 +780,22 @@ mod tests {
                 "TEARDOWN"
             ]
         );
+    }
+
+    #[test]
+    fn et_inside_cn_cannot_bypass_airplay2_encryption_guard() {
+        // Forged `;et=0` or `,et=0` inside `cn=` must not bypass a subsequent `et=4`
+        assert!(validate_raop_capabilities_hint("192.168.1.50:5000", Some("raop://cn=0;et=0;et=4")).is_err());
+        assert!(validate_raop_capabilities_hint("192.168.1.50:5000", Some("raop://cn=0,et=0;et=4")).is_err());
+        assert!(validate_raop_capabilities_hint("192.168.1.50:5000", Some("raop://et=3,5")).is_err());
+        // Legitimate unencrypted RAOP (`et` contains `0`) succeeds
+        assert!(validate_raop_capabilities_hint("192.168.1.50:5000", Some("raop://cn=0,1;et=0,1")).is_ok());
+        assert!(validate_raop_capabilities_hint("192.168.1.50:5000", Some("raop://cn=0,1;et=0")).is_ok());
+    }
+
+    #[test]
+    fn parse_rtsp_transport_ports_rejects_zero_port() {
+        let resp = "RTSP/1.0 200 OK\r\nTransport: RTP/AVP/UDP;unicast;server_port=0;control_port=0;timing_port=6002\r\n\r\n";
+        assert_eq!(parse_rtsp_transport_ports(resp), (None, None, Some(6002)));
     }
 }

@@ -24,8 +24,10 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
 use crate::archive::{ArchivePcmDecoder, is_archive_codec_path};
+#[cfg(not(target_os = "windows"))]
+use crate::dsd::DsdDopReader;
 use crate::dsd::{
-    DsdDopReader, DsdPcmDecoder, RawCdBinDecoder, SacdIsoPcmDecoder, is_dsd_path, is_raw_cd_bin,
+    DsdPcmDecoder, RawCdBinDecoder, SacdIsoPcmDecoder, is_dsd_path, is_raw_cd_bin,
     open_sacd_dst_pcm_decoder, probe_sacd_iso,
 };
 use crate::dsp::{RealtimeDsp, SharedDspParams};
@@ -593,7 +595,7 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Option<Vec<f32>> {
         .ok()?;
 
     let mut raw_peaks: Vec<f32> = Vec::with_capacity(bins * 4);
-    let mut sample_buf: Option<(usize, SampleBuffer<f32>)> = None;
+    let mut sample_buf: Option<(usize, usize, SampleBuffer<f32>)> = None;
     let mut packet_idx = 0usize;
     let decimate_stride = match total_frames {
         Some(f) if f > 44_100 * 600 => 4,
@@ -620,11 +622,12 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Option<Vec<f32>> {
         decode_err_streak = 0;
         let spec = *audio.spec();
         let cap = audio.capacity();
+        let ch = spec.channels.count().max(1);
         let samples = match &mut sample_buf {
-            Some((cur_cap, sb)) if *cur_cap >= cap => sb,
+            Some((cur_cap, cur_ch, sb)) if *cur_cap >= cap && *cur_ch == ch => sb,
             slot => {
-                *slot = Some((cap, SampleBuffer::<f32>::new(cap as u64, spec)));
-                &mut slot.as_mut().unwrap().1
+                *slot = Some((cap, ch, SampleBuffer::<f32>::new(cap as u64, spec)));
+                &mut slot.as_mut().unwrap().2
             }
         };
         samples.copy_interleaved_ref(audio);
@@ -635,14 +638,14 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Option<Vec<f32>> {
         // Compute RMS + peak blend for musical dynamics (classical crescendos read beautifully)
         let mut sum_sq = 0.0_f32;
         let mut peak = 0.0_f32;
-        for &s in data.iter().step_by(2) {
+        for &s in data.iter().step_by(ch) {
             let a = s.abs();
             sum_sq += a * a;
             if a > peak {
                 peak = a;
             }
         }
-        let n = (data.len() / 2).max(1) as f32;
+        let n = (data.len() / ch).max(1) as f32;
         let rms = (sum_sq / n).sqrt();
         raw_peaks.push((rms * 0.7 + peak * 0.3).min(1.0));
     }
@@ -969,6 +972,10 @@ struct DecoderState {
     time_base: Option<TimeBase>,
     is_variable_bitrate: bool,
     nominal_kbps: Option<u32>,
+    /// True when `open_with_cue` already extracted an individual track starting at `0.0s`
+    /// (e.g. DST-compressed SACD ISO extracted to a standalone `.dsf`), so callers must NOT
+    /// seek a second time to the disc-wide `cue_start`.
+    cue_already_applied: bool,
 }
 
 impl DecoderState {
@@ -992,6 +999,7 @@ impl DecoderState {
                 time_base: Some(TimeBase::new(1, sr)),
                 is_variable_bitrate: true,
                 nominal_kbps: None,
+                cue_already_applied: false,
             });
         }
         if is_archive_codec_path(path) {
@@ -1010,6 +1018,7 @@ impl DecoderState {
                 time_base: Some(TimeBase::new(1, sr)),
                 is_variable_bitrate: true,
                 nominal_kbps: kbps,
+                cue_already_applied: false,
             });
         }
         if is_dsd_path(path) {
@@ -1027,6 +1036,7 @@ impl DecoderState {
                 time_base: Some(TimeBase::new(1, sr)),
                 is_variable_bitrate: false,
                 nominal_kbps: Some(kbps),
+                cue_already_applied: false,
             });
         }
         if path
@@ -1049,6 +1059,7 @@ impl DecoderState {
                     time_base: Some(TimeBase::new(1, sr)),
                     is_variable_bitrate: false,
                     nominal_kbps: Some(5645),
+                    cue_already_applied: true,
                 });
             }
             let first = info
@@ -1072,6 +1083,7 @@ impl DecoderState {
                 time_base: Some(TimeBase::new(1, sr)),
                 is_variable_bitrate: false,
                 nominal_kbps: Some(5645),
+                cue_already_applied: false,
             });
         }
         if is_raw_cd_bin(path) {
@@ -1086,6 +1098,7 @@ impl DecoderState {
                 time_base: Some(TimeBase::new(1, 44_100)),
                 is_variable_bitrate: false,
                 nominal_kbps: Some(1411),
+                cue_already_applied: false,
             });
         }
 
@@ -1147,6 +1160,7 @@ impl DecoderState {
             time_base,
             is_variable_bitrate: is_vbr,
             nominal_kbps: None,
+            cue_already_applied: false,
         })
     }
 
@@ -1194,7 +1208,7 @@ impl DecoderState {
     /// Decodes the next chunk of interleaved `f32` PCM into `pcm_out`.
     fn decode_chunk(
         &mut self,
-        decode_buf: &mut Option<(usize, SampleBuffer<f32>)>,
+        decode_buf: &mut Option<(usize, usize, SampleBuffer<f32>)>,
         pcm_out: &mut Vec<f32>,
         packet_errors: &mut usize,
     ) -> Result<DecodeChunk> {
@@ -1298,13 +1312,18 @@ impl DecoderState {
                             let frames_in_pkt = audio.frames() as u64;
                             let cap = audio.capacity();
                             let buf = match decode_buf {
-                                Some((cur_cap, sb)) if *cur_cap >= cap => sb,
+                                Some((cur_cap, cur_ch, sb))
+                                    if *cur_cap >= cap && *cur_ch == channels =>
+                                {
+                                    sb
+                                }
                                 slot => {
                                     *slot = Some((
                                         cap,
+                                        channels,
                                         SampleBuffer::<f32>::new(cap as u64, spec_audio),
                                     ));
-                                    &mut slot.as_mut().unwrap().1
+                                    &mut slot.as_mut().unwrap().2
                                 }
                             };
                             buf.copy_interleaved_ref(audio);
@@ -1415,8 +1434,32 @@ struct OutputStream {
     _exclusive_guard: Option<ExclusiveDeviceGuard>,
     played_frames: Arc<AtomicU64>,
     seek_generation: Arc<AtomicU64>,
+    seek_acked_generation: Arc<AtomicU64>,
     seek_target_secs: Arc<AtomicU64>,
     reopen_needed: Arc<AtomicBool>,
+}
+
+impl OutputStream {
+    /// Waits briefly (up to 60 ms) for the local audio callback to acknowledge `consumer.clear()`
+    /// for `target_gen` so fresh post-seek audio is never wiped by a racing callback flush.
+    fn wait_for_seek_ack(&self, target_gen: u64) {
+        if matches!(self.stream, OutputStreamInner::Lan(_)) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(60);
+        while self.seek_acked_generation.load(Ordering::Acquire) < target_gen
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn bump_seek_generation_and_wait(&self, is_playing: bool) {
+        let next_gen = self.seek_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if is_playing {
+            self.wait_for_seek_ack(next_gen);
+        }
+    }
 }
 
 /// Lightweight immutable stream metadata extracted from an opened `DecoderState`
@@ -1430,6 +1473,7 @@ struct TrackStreamMeta {
     time_base: Option<TimeBase>,
     is_variable_bitrate: bool,
     nominal_kbps: Option<u32>,
+    cue_already_applied: bool,
 }
 
 impl TrackStreamMeta {
@@ -1442,6 +1486,23 @@ impl TrackStreamMeta {
             time_base: dec.time_base,
             is_variable_bitrate: dec.is_variable_bitrate,
             nominal_kbps: dec.nominal_kbps,
+            cue_already_applied: dec.cue_already_applied,
+        }
+    }
+
+    fn effective_duration(&self, spec: &PlaybackSpec) -> Option<f64> {
+        if self.cue_already_applied && spec.cue_end.is_none() {
+            self.duration
+        } else {
+            spec.effective_duration(self.duration)
+        }
+    }
+
+    fn decoder_start_secs(&self, spec: &PlaybackSpec) -> f64 {
+        if self.cue_already_applied {
+            spec.start_offset.max(0.0)
+        } else {
+            spec.file_start_secs()
         }
     }
 }
@@ -1671,7 +1732,11 @@ fn spawn_progressive_ram_loader(
     if max_samples < sr as usize * ch * 2 {
         return Err(Box::new(decoder));
     }
-    let track_dur = spec.effective_duration(decoder.duration);
+    let track_dur = if decoder.cue_already_applied && spec.cue_end.is_none() {
+        decoder.duration
+    } else {
+        spec.effective_duration(decoder.duration)
+    };
     let est_bytes = track_dur
         .map(|dur| (dur * sr as f64 * ch as f64 * 4.0) as usize)
         .unwrap_or(sr as usize * ch * 4 * 180);
@@ -1680,7 +1745,8 @@ fn spawn_progressive_ram_loader(
     {
         return Err(Box::new(decoder));
     }
-    if spec.cue_start > 0.05 && decoder.seek(spec.cue_start).is_err() {
+    if !decoder.cue_already_applied && spec.cue_start > 0.05 && decoder.seek(spec.cue_start).is_err()
+    {
         return Err(Box::new(decoder));
     }
     let max_track_frames: Option<usize> = spec
@@ -1712,7 +1778,7 @@ fn spawn_progressive_ram_loader(
     let _ = thread::Builder::new()
         .name("txplayer-ram-loader".into())
         .spawn(move || {
-            let mut sample_buf: Option<(usize, SampleBuffer<f32>)> = None;
+            let mut sample_buf: Option<(usize, usize, SampleBuffer<f32>)> = None;
             let mut pcm_scratch: Vec<f32> = Vec::with_capacity(8192);
             let mut batch: Vec<f32> = Vec::with_capacity(16_384 * ch);
             let mut packet_errors = 0usize;
@@ -1829,20 +1895,30 @@ enum PrimeOutcome {
 }
 
 /// Waits briefly until `buf` has decoded at least `target_frames` (typically ~0.25s = ~15 ms)
-/// or finished, checking `commands` every 2 ms so skip/stop remains instantaneous.
+/// or finished, checking `commands` every 2 ms so skip/stop remains instantaneous while
+/// preserving non-interrupting commands (`Pause`, `Seek`, `SetSpeed`, etc.) in `pending_cmds`.
 fn wait_for_ram_frames(
     buf: &ProgressiveRamBuffer,
     target_frames: usize,
     commands: &Receiver<AudioCommand>,
+    pending_cmds: &mut std::collections::VecDeque<AudioCommand>,
 ) -> PrimeOutcome {
     while buf.ready_frames() < target_frames && !buf.is_finished() {
-        if let Ok(cmd) = commands.try_recv() {
+        while let Ok(cmd) = commands.try_recv() {
             match cmd {
                 AudioCommand::Play(_) | AudioCommand::Stop | AudioCommand::Shutdown => {
                     buf.cancel();
                     return PrimeOutcome::Interrupted(cmd);
                 }
-                _ => {}
+                AudioCommand::Seek(s) => {
+                    // Supersede any queued seek and return immediately so the caller handles the new target
+                    pending_cmds.retain(|c| !matches!(c, AudioCommand::Seek(_)));
+                    pending_cmds.push_back(AudioCommand::Seek(s));
+                    return PrimeOutcome::Ready;
+                }
+                other => {
+                    pending_cmds.push_back(other);
+                }
             }
         }
         thread::sleep(Duration::from_millis(2));
@@ -1907,7 +1983,9 @@ impl NextPreloadJob {
                 if bg_cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let Ok(mut next_dec) = DecoderState::open(&next_spec.path) else {
+                let Ok(mut next_dec) =
+                    DecoderState::open_with_cue(&next_spec.path, next_spec.cue_start)
+                else {
                     if let Ok(mut g) = bg_res.lock() {
                         *g = Some(PreloadedNextTrack::Failed);
                     }
@@ -1947,7 +2025,7 @@ impl NextPreloadJob {
                             ActiveTrackSource::Ram(RamPlaybackCursor::new(buf, start_frame))
                         }
                         Err(mut dec) => {
-                            let start_f = next_spec.file_start_secs();
+                            let start_f = meta.decoder_start_secs(&next_spec);
                             if start_f > 0.05 {
                                 let _ = dec.seek(start_f);
                             }
@@ -1955,7 +2033,7 @@ impl NextPreloadJob {
                         }
                     }
                 } else {
-                    let start_f = next_spec.file_start_secs();
+                    let start_f = meta.decoder_start_secs(&next_spec);
                     if start_f > 0.05 {
                         let _ = next_dec.seek(start_f);
                     }
@@ -2052,7 +2130,7 @@ fn play_file(
 
     let mut initial_decoder = DecoderState::open_with_cue(&spec.path, spec.cue_start)?;
     let mut meta = TrackStreamMeta::from_decoder(&initial_decoder);
-    let initial_file_pos = spec.file_start_secs();
+    let initial_decoder_pos = meta.decoder_start_secs(&spec);
     let is_live_stream = is_stream_url(&spec.path);
     let avail_ram = available_system_ram_bytes();
     let ram_budget = if prefs.ram_playback && !is_live_stream {
@@ -2060,13 +2138,15 @@ fn play_file(
     } else {
         0
     };
+    let mut pending_cmds: std::collections::VecDeque<AudioCommand> =
+        std::collections::VecDeque::new();
     let mut source: ActiveTrackSource = if ram_budget > 0 {
         match spawn_progressive_ram_loader(initial_decoder, ram_budget, spec.clone()) {
             Ok(buf) => {
                 let start_frame =
                     (spec.start_offset.max(0.0) * meta.source_sample_rate as f64).round() as usize;
                 let prime_target = start_frame + (meta.source_sample_rate as usize / 4).max(2048);
-                match wait_for_ram_frames(&buf, prime_target, commands) {
+                match wait_for_ram_frames(&buf, prime_target, commands, &mut pending_cmds) {
                     PrimeOutcome::Ready => {
                         crate::debug_log::audio(format!(
                             "Async RAM buffer primed (~{} MB est, budget {} MB, avail {} MB)",
@@ -2085,15 +2165,15 @@ fn play_file(
                     ram_budget / (1024 * 1024),
                     avail_ram.unwrap_or(0) / (1024 * 1024)
                 ));
-                if initial_file_pos > 0.05 {
-                    let _ = dec.seek(initial_file_pos);
+                if initial_decoder_pos > 0.05 {
+                    let _ = dec.seek(initial_decoder_pos);
                 }
                 ActiveTrackSource::Direct(dec)
             }
         }
     } else {
-        if initial_file_pos > 0.05 {
-            let _ = initial_decoder.seek(initial_file_pos);
+        if initial_decoder_pos > 0.05 {
+            let _ = initial_decoder.seek(initial_decoder_pos);
         }
         ActiveTrackSource::Direct(Box::new(initial_decoder))
     };
@@ -2127,6 +2207,8 @@ fn play_file(
             device,
             &device_name,
             meta.source_sample_rate,
+            meta.source_channels,
+            prefs.surround_downmix,
             effective_oversampling,
             prefs.exclusive_mode,
             volume,
@@ -2141,6 +2223,7 @@ fn play_file(
         ResolvedTarget::Lan(lan_dev) => {
             let played_frames = Arc::new(AtomicU64::new(0));
             let seek_generation = Arc::new(AtomicU64::new(0));
+            let seek_acked_generation = Arc::new(AtomicU64::new(0));
             let seek_target_secs = Arc::new(AtomicU64::new(spec.start_offset.max(0.0).to_bits()));
             let reopen_needed = Arc::new(AtomicBool::new(false));
             let passthrough_candidate = if (prefs.speed - 1.0).abs() < 0.001 {
@@ -2184,6 +2267,7 @@ fn play_file(
                     _exclusive_guard: None,
                     played_frames,
                     seek_generation,
+                    seek_acked_generation,
                     seek_target_secs,
                     reopen_needed,
                 },
@@ -2197,11 +2281,20 @@ fn play_file(
     let hw_rate_switched = output.hw_rate_switched;
     visual_tap.set_sample_rate(output_rate);
 
+    let effective_downmix =
+        |mode: SurroundDownmixMode, out_ch: usize, src_ch: usize| -> SurroundDownmixMode {
+            if mode == SurroundDownmixMode::DirectPassThrough && src_ch > 2 && out_ch <= 2 {
+                SurroundDownmixMode::ItuStereo
+            } else {
+                mode
+            }
+        };
+
     let mut track_origin_secs = spec.start_offset.max(0.0);
     let mut track_origin_frame: u64 = 0;
     let mut written_frames: u64 = 0;
     let mut decoded_source_frames: u64 =
-        (initial_file_pos * meta.source_sample_rate as f64).round() as u64;
+        (initial_decoder_pos * meta.source_sample_rate as f64).round() as u64;
     let mut fade_in_remaining: usize = 0;
     let mut fade_in_total: usize = 0;
     let mut pending_gapless: Option<PendingGapless> = None;
@@ -2213,7 +2306,7 @@ fn play_file(
         ActiveTrackSource::Ram(rb) => Some(rb.buf.current_byte_len()),
         ActiveTrackSource::Direct(_) => None,
     };
-    let eff_dur = spec.effective_duration(meta.duration);
+    let eff_dur = meta.effective_duration(&spec);
     let bp_active = bit_perfect.load(Ordering::Relaxed)
         && meta.source_sample_rate == output_rate
         && (prefs.speed - 1.0).abs() < 0.001;
@@ -2243,7 +2336,7 @@ fn play_file(
         output.channels,
         prefs.speed,
         prefs.resampler_quality,
-        prefs.surround_downmix,
+        effective_downmix(prefs.surround_downmix, output.channels, meta.source_channels),
         prefs.surround_lfe_mix,
     )?;
     let mut stats = BitrateMonitor::new(meta.time_base, meta.is_variable_bitrate);
@@ -2255,7 +2348,7 @@ fn play_file(
     }
     let mut current_block = Vec::new();
     let mut block_offset = 0;
-    let mut decode_buf: Option<(usize, SampleBuffer<f32>)> = None;
+    let mut decode_buf: Option<(usize, usize, SampleBuffer<f32>)> = None;
     let mut pcm_scratch: Vec<f32> = Vec::with_capacity(8192);
     let mut ram_chunk_scratch: Vec<f32> = Vec::with_capacity(8192);
     let mut xfade_next_scratch: Vec<f32> = Vec::with_capacity(8192);
@@ -2366,7 +2459,9 @@ fn play_file(
             return Ok(PlaybackExit::ReopenSpec(reopen));
         }
 
-        let command = if paused {
+        let command = if let Some(cmd) = pending_cmds.pop_front() {
+            Some(cmd)
+        } else if paused {
             match commands.recv_timeout(Duration::from_millis(60)) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -2389,6 +2484,10 @@ fn play_file(
                 AudioCommand::Resume => {
                     if paused {
                         output.stream.play()?;
+                        // Ensure any seek performed while paused is flushed by the callback
+                        // before the producer pushes fresh post-seek audio into the ring buffer.
+                        let target_gen = output.seek_generation.load(Ordering::Acquire);
+                        output.wait_for_seek_ack(target_gen);
                         paused = false;
                         visual_tap.set_active(true);
                         let _ = events.send(AudioEvent::Playing(true));
@@ -2402,15 +2501,23 @@ fn play_file(
                 }
                 AudioCommand::Seek(rel_seconds) => {
                     let clamped_rel = rel_seconds.max(0.0);
-                    let abs_secs = spec.cue_start + clamped_rel;
+                    let decoder_target = if meta.cue_already_applied {
+                        clamped_rel
+                    } else {
+                        spec.cue_start + clamped_rel
+                    };
                     let seek_res = match &mut source {
                         ActiveTrackSource::Ram(rb) => {
                             let target_f =
                                 (clamped_rel * meta.source_sample_rate as f64).round() as usize;
                             if target_f > rb.buf.ready_frames()
                                 && !rb.buf.is_finished()
-                                && let PrimeOutcome::Interrupted(cmd) =
-                                    wait_for_ram_frames(&rb.buf, target_f, commands)
+                                && let PrimeOutcome::Interrupted(cmd) = wait_for_ram_frames(
+                                    &rb.buf,
+                                    target_f,
+                                    commands,
+                                    &mut pending_cmds,
+                                )
                             {
                                 visual_tap.set_active(false);
                                 return Ok(PlaybackExit::Command(cmd));
@@ -2419,7 +2526,7 @@ fn play_file(
                             rb.last_emitted_bucket = None;
                             Ok(())
                         }
-                        ActiveTrackSource::Direct(dec) => dec.seek(abs_secs),
+                        ActiveTrackSource::Direct(dec) => dec.seek(decoder_target),
                     };
                     match seek_res {
                         Ok(()) => {
@@ -2445,7 +2552,7 @@ fn play_file(
                             }
                             stats.reset();
                             decoded_source_frames =
-                                (abs_secs * meta.source_sample_rate as f64).round() as u64;
+                                (decoder_target * meta.source_sample_rate as f64).round() as u64;
                             let cur_played = output.played_frames.load(Ordering::Relaxed);
                             track_origin_frame = cur_played;
                             track_origin_secs = clamped_rel;
@@ -2453,7 +2560,7 @@ fn play_file(
                             output
                                 .seek_target_secs
                                 .store(clamped_rel.to_bits(), Ordering::Release);
-                            output.seek_generation.fetch_add(1, Ordering::Release);
+                            output.bump_seek_generation_and_wait(!paused);
                             let _ = events.send(AudioEvent::Position(clamped_rel));
                         }
                         Err(err) => {
@@ -2491,7 +2598,11 @@ fn play_file(
                             output.channels,
                             prefs.speed,
                             prefs.resampler_quality,
-                            prefs.surround_downmix,
+                            effective_downmix(
+                                prefs.surround_downmix,
+                                output.channels,
+                                meta.source_channels,
+                            ),
                             prefs.surround_lfe_mix,
                         ) {
                             resampler = new_r;
@@ -2505,7 +2616,22 @@ fn play_file(
                     prefs.gapless_enabled = g;
                 }
                 AudioCommand::SetCrossfade(c) => {
-                    prefs.crossfade_secs = c.clamp(0.0, 6.0);
+                    let new_xfade = c.clamp(0.0, 6.0);
+                    if new_xfade <= 0.05 && did_overlap_crossfade {
+                        if let Some(PreloadedNextTrack::Ready {
+                            spec: ref ns,
+                            meta: ref nm,
+                            source: ActiveTrackSource::Ram(ref mut nrb),
+                        }) = next_ready
+                        {
+                            nrb.frame_cursor = (ns.start_offset.max(0.0)
+                                * nm.source_sample_rate as f64)
+                                .round()
+                                as usize;
+                        }
+                        did_overlap_crossfade = false;
+                    }
+                    prefs.crossfade_secs = new_xfade;
                 }
                 AudioCommand::SetReplayGainLinear(g) => {
                     let clamped = g.clamp(0.1, 4.0);
@@ -2569,9 +2695,29 @@ fn play_file(
                     }
                 }
                 AudioCommand::SetSurroundDownmix { mode, lfe } => {
+                    let mode_changed = prefs.surround_downmix != mode;
                     prefs.surround_downmix = mode;
                     prefs.surround_lfe_mix = lfe;
-                    resampler.set_downmix(mode, lfe);
+                    if mode_changed
+                        && meta.source_channels > 2
+                        && (mode == SurroundDownmixMode::DirectPassThrough || output.channels > 2)
+                    {
+                        let pos = calc_position(
+                            played_now,
+                            track_origin_frame,
+                            track_origin_secs,
+                            prefs.speed,
+                        );
+                        visual_tap.set_active(false);
+                        let mut reopen = spec;
+                        reopen.start_offset = pos;
+                        reopen.start_paused = paused;
+                        return Ok(PlaybackExit::ReopenSpec(reopen));
+                    }
+                    resampler.set_downmix(
+                        effective_downmix(mode, output.channels, meta.source_channels),
+                        lfe,
+                    );
                 }
                 AudioCommand::SelectDevice(name) => {
                     prefs.preferred_device = name;
@@ -2603,14 +2749,19 @@ fn play_file(
             && b > a + 0.1
             && current_pos >= b
         {
-            let abs_a = spec.cue_start + a.max(0.0);
+            let clamped_a = a.max(0.0);
+            let decoder_a = if meta.cue_already_applied {
+                clamped_a
+            } else {
+                spec.cue_start + clamped_a
+            };
             let seek_ok = match &mut source {
                 ActiveTrackSource::Ram(rb) => {
-                    let target_f = (a.max(0.0) * meta.source_sample_rate as f64).round() as usize;
+                    let target_f = (clamped_a * meta.source_sample_rate as f64).round() as usize;
                     rb.frame_cursor = target_f.min(rb.buf.ready_frames());
                     true
                 }
-                ActiveTrackSource::Direct(dec) => dec.seek(abs_a).is_ok(),
+                ActiveTrackSource::Direct(dec) => dec.seek(decoder_a).is_ok(),
             };
             if seek_ok {
                 resampler.reset();
@@ -2619,12 +2770,12 @@ fn play_file(
                 decoder_finished = false;
                 pending_gapless = None;
                 decoded_source_frames =
-                    (abs_a * meta.source_sample_rate as f64).round() as u64;
+                    (decoder_a * meta.source_sample_rate as f64).round() as u64;
                 let cur_played = output.played_frames.load(Ordering::Relaxed);
                 track_origin_frame = cur_played;
-                track_origin_secs = a.max(0.0);
+                track_origin_secs = clamped_a;
                 written_frames = cur_played;
-                output.seek_generation.fetch_add(1, Ordering::Release);
+                output.bump_seek_generation_and_wait(true);
                 let _ = events.send(AudioEvent::Position(track_origin_secs));
                 continue;
             }
@@ -2644,7 +2795,7 @@ fn play_file(
             && (prefs.gapless_enabled || prefs.crossfade_secs > 0.05)
             && let Some(ref next_s) = prefs.next_spec
         {
-            let est_dur = spec.effective_duration(meta.duration).or_else(|| match &source {
+            let est_dur = meta.effective_duration(&spec).or_else(|| match &source {
                 ActiveTrackSource::Ram(rb) if rb.buf.is_finished() => {
                     Some(rb.buf.ready_frames() as f64 / meta.source_sample_rate.max(1) as f64)
                 }
@@ -2736,7 +2887,7 @@ fn play_file(
                 // Fallback open if track had unknown duration and preload didn't start early
                 if next_ready.is_none()
                     && let Some(next_s) = prefs.next_spec.clone()
-                    && let Ok(mut next_dec) = DecoderState::open(&next_s.path)
+                    && let Ok(mut next_dec) = DecoderState::open_with_cue(&next_s.path, next_s.cue_start)
                 {
                     let rate_switch_needed = bit_perfect.load(Ordering::Relaxed)
                         && next_dec.source_sample_rate != output_rate;
@@ -2753,7 +2904,7 @@ fn play_file(
                         } else {
                             0
                         };
-                        let start_f = next_s.file_start_secs();
+                        let start_f = next_meta.decoder_start_secs(&next_s);
                         let start_frame = (next_s.start_offset.max(0.0)
                             * next_meta.source_sample_rate as f64)
                             .round() as usize;
@@ -2766,9 +2917,12 @@ fn play_file(
                                 Ok(buf) => {
                                     let prime = start_frame
                                         + (next_meta.source_sample_rate as usize / 8).max(1024);
-                                    if let PrimeOutcome::Interrupted(cmd) =
-                                        wait_for_ram_frames(&buf, prime, commands)
-                                    {
+                                    if let PrimeOutcome::Interrupted(cmd) = wait_for_ram_frames(
+                                        &buf,
+                                        prime,
+                                        commands,
+                                        &mut pending_cmds,
+                                    ) {
                                         visual_tap.set_active(false);
                                         return Ok(PlaybackExit::Command(cmd));
                                     }
@@ -2808,7 +2962,11 @@ fn play_file(
                                 output.channels,
                                 prefs.speed,
                                 prefs.resampler_quality,
-                                prefs.surround_downmix,
+                                effective_downmix(
+                                    prefs.surround_downmix,
+                                    output.channels,
+                                    next_meta.source_channels,
+                                ),
                                 prefs.surround_lfe_mix,
                             ) {
                                 // Clear prefs.next_spec since we're consuming it now
@@ -2830,7 +2988,7 @@ fn play_file(
                                     next_s.start_offset = rb.frame_cursor as f64
                                         / next_meta.source_sample_rate.max(1) as f64;
                                 }
-                                let next_dur = next_s.effective_duration(next_meta.duration);
+                                let next_dur = next_meta.effective_duration(&next_s);
                                 pending_gapless = Some(PendingGapless {
                                     boundary_frame: written_frames,
                                     spec: next_s.clone(),
@@ -2852,7 +3010,7 @@ fn play_file(
                                     fade_in_remaining = 0;
                                 }
                                 did_overlap_crossfade = false;
-                                let start_f = next_s.file_start_secs();
+                                let start_f = next_meta.decoder_start_secs(&next_s);
                                 source = next_src;
                                 meta = next_meta;
                                 resampler = next_resampler;
@@ -2894,6 +3052,36 @@ fn play_file(
             let done = rb.buf.is_finished();
             if rb.frame_cursor >= ready {
                 if done {
+                    if rb.buf.overflowed.load(Ordering::Acquire) {
+                        // RAM buffer stopped early due to memory budget or decode error: seamlessly
+                        // fall back to direct disk streaming at the exact resume position instead
+                        // of silently truncating the track mid-song!
+                        let resume_rel = ready as f64 / meta.source_sample_rate.max(1) as f64;
+                        match DecoderState::open_with_cue(&spec.path, spec.cue_start) {
+                            Ok(mut dec) => {
+                                let resume_target = if dec.cue_already_applied {
+                                    resume_rel
+                                } else {
+                                    spec.cue_start + resume_rel
+                                };
+                                if dec.seek(resume_target).is_ok() {
+                                    crate::debug_log::warn(format!(
+                                        "RAM buffer reached limit at {resume_target:.1}s; continuing via direct stream"
+                                    ));
+                                    source = ActiveTrackSource::Direct(Box::new(dec));
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                crate::debug_log::error(format!(
+                                    "RAM fallback direct reopen failed: {e}"
+                                ));
+                            }
+                        }
+                        let _ = events.send(AudioEvent::Error(
+                            "RAM playback buffer overflowed/failed mid-track".into(),
+                        ));
+                    }
                     resampler.finish();
                     decoder_finished = true;
                 } else {
@@ -2912,7 +3100,7 @@ fn play_file(
             let end_secs = if done {
                 Some(ready as f64 / sr)
             } else {
-                spec.effective_duration(meta.duration)
+                meta.effective_duration(&spec)
             };
 
             let xfade_s = prefs.crossfade_secs as f64;
@@ -2921,27 +3109,29 @@ fn play_file(
                 && let Some(end_s) = end_secs
                 && pkt_end_s > (end_s - xfade_s).max(0.0)
             {
-                // True equal-power overlap crossfade if next track is preloaded in RAM at matching rate/channels!
-                let can_overlap = matches!(
-                    next_ready,
-                    Some(PreloadedNextTrack::Ready {
-                        meta: ref nm,
-                        source: ActiveTrackSource::Ram(_),
-                        ..
-                    }) if nm.source_sample_rate == meta.source_sample_rate
-                        && nm.source_channels == ch
-                );
-                if can_overlap {
-                    let fade_start = (end_s - xfade_s).max(0.0);
-                    let overlap_start_idx = (0..chunk_frames)
-                        .find(|&fi| (rb.frame_cursor + fi) as f64 / sr > fade_start)
-                        .unwrap_or(chunk_frames);
-                    let overlap_frames = chunk_frames - overlap_start_idx;
-                    if overlap_frames > 0
-                        && let Some(PreloadedNextTrack::Ready {
-                            source: ActiveTrackSource::Ram(ref mut nrb),
+                let fade_start = (end_s - xfade_s).max(0.0);
+                let overlap_start_idx = (0..chunk_frames)
+                    .find(|&fi| (rb.frame_cursor + fi) as f64 / sr > fade_start)
+                    .unwrap_or(chunk_frames);
+                let overlap_frames = chunk_frames - overlap_start_idx;
+                // True equal-power overlap crossfade only when next track has enough decoded RAM
+                // frames ready to cover this entire overlap slice (prevents silence stutter).
+                let can_overlap = overlap_frames > 0
+                    && matches!(
+                        next_ready,
+                        Some(PreloadedNextTrack::Ready {
+                            meta: ref nm,
+                            source: ActiveTrackSource::Ram(ref nrb),
                             ..
-                        }) = next_ready
+                        }) if nm.source_sample_rate == meta.source_sample_rate
+                            && nm.source_channels == ch
+                            && nrb.buf.ready_frames() >= nrb.frame_cursor + overlap_frames
+                    );
+                if can_overlap {
+                    if let Some(PreloadedNextTrack::Ready {
+                        source: ActiveTrackSource::Ram(ref mut nrb),
+                        ..
+                    }) = next_ready
                     {
                         let copied = nrb.buf.copy_frames(
                             nrb.frame_cursor,
@@ -2999,7 +3189,12 @@ fn play_file(
         if let Some(cue_end) = spec.cue_end {
             let decoded_secs =
                 decoded_source_frames as f64 / meta.source_sample_rate.max(1) as f64;
-            if decoded_secs >= cue_end {
+            let end_limit = if meta.cue_already_applied {
+                (cue_end - spec.cue_start).max(0.0)
+            } else {
+                cue_end
+            };
+            if decoded_secs >= end_limit {
                 resampler.finish();
                 decoder_finished = true;
                 continue;
@@ -3022,15 +3217,19 @@ fn play_file(
                 let frames_in_pkt = raw_samples.len() / channels.max(1);
 
                 // Optional smooth fade-out / overlap crossfade near end of track
-                let end_secs = spec.cue_end.or(meta.duration);
+                let (end_secs, base_start) = if meta.cue_already_applied {
+                    (meta.effective_duration(&spec), 0.0)
+                } else {
+                    (spec.cue_end.or(meta.duration), spec.cue_start)
+                };
                 let sr = meta.source_sample_rate.max(1) as f64;
                 let fade_s = (prefs.crossfade_secs * 0.5) as f64;
                 let pkt_end_s = (decoded_source_frames + frames_in_pkt as u64) as f64 / sr;
                 if prefs.crossfade_secs > 0.05
                     && let Some(end_s) = end_secs
-                    && pkt_end_s > (end_s - fade_s).max(spec.cue_start)
+                    && pkt_end_s > (end_s - fade_s).max(base_start)
                 {
-                    let fade_start = (end_s - fade_s).max(spec.cue_start);
+                    let fade_start = (end_s - fade_s).max(base_start);
                     let mut faded = raw_samples.to_vec();
                     for f_idx in 0..frames_in_pkt {
                         let t_s = (decoded_source_frames + f_idx as u64) as f64 / sr;
@@ -3143,6 +3342,22 @@ fn try_play_dsd_dop(
     visual_tap: &Arc<VisualTap>,
     prefs: &mut AudioEnginePrefs,
 ) -> Option<PlaybackExit> {
+    // Safety gate: DoP v1.1 packs 1-bit sigma-delta DSD into 24-bit PCM words. If ANY OS mixer,
+    // resampler, or volume control touches those samples, the DAC interprets them as full-scale
+    // broadband/ultrasonic noise capable of damaging tweeters and hearing.
+    // On Windows, `cpal` runs in WASAPI Shared Mode (`ExclusiveDeviceGuard::acquire` is a no-op),
+    // so refuse DoP on shared `cpal` and safely fall back to 64-bit FIR DSD-to-PCM decoding.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (device, device_name, spec, commands, events, bit_perfect, direct_volume_lock, visual_tap, prefs);
+        crate::debug_log::warn(
+            "DoP disabled on Windows shared cpal path for acoustic safety; falling back to 64-bit FIR PCM",
+        );
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
     let mut reader = DsdDopReader::open(&spec.path).ok()?;
     let dop_rate = reader.dop_sample_rate;
 
@@ -3163,6 +3378,12 @@ fn try_play_dsd_dop(
     let exclusive_guard = ExclusiveDeviceGuard::acquire(&device_name, dop_rate, true, true);
     let exclusive_active = exclusive_guard.status.hog_acquired;
     let hw_rate_switched = exclusive_guard.status.hw_rate_switched;
+    if !exclusive_active || !hw_rate_switched {
+        crate::debug_log::warn(format!(
+            "Refusing DoP on '{device_name}' without verified exclusive hog ({exclusive_active}) and hardware rate lock ({hw_rate_switched}); falling back to 64-bit FIR PCM"
+        ));
+        return None;
+    }
 
     let stream_cfg = StreamConfig {
         channels: 2,
@@ -3334,6 +3555,7 @@ fn try_play_dsd_dop(
                 }
                 AudioCommand::Stop => {
                     visual_tap.set_active(false);
+                    let _ = events.send(AudioEvent::Stopped);
                     drop(stream);
                     drop(exclusive_guard);
                     return Some(PlaybackExit::Stopped);
@@ -3420,12 +3642,14 @@ fn try_play_dsd_dop(
             let _ = events.send(AudioEvent::Position(cur_pos));
             last_pos_emit = Instant::now();
         }
-        if eof && played_frames.load(Ordering::Relaxed) >= written_frames {
+        if eof && dop_prod.is_empty() {
             visual_tap.set_active(false);
+            let _ = events.send(AudioEvent::Ended);
             drop(stream);
             drop(exclusive_guard);
             return Some(PlaybackExit::Ended);
         }
+    }
     }
 }
 
@@ -3434,6 +3658,8 @@ fn create_output_stream(
     device: &Device,
     device_name: &str,
     source_rate: u32,
+    source_channels: usize,
+    downmix_mode: SurroundDownmixMode,
     oversampling: OversamplingMode,
     exclusive_mode: bool,
     volume: &Arc<AtomicU32>,
@@ -3462,6 +3688,7 @@ fn create_output_stream(
     if exclusive_mode {
         let played_frames = Arc::new(AtomicU64::new(0));
         let seek_generation = Arc::new(AtomicU64::new(0));
+        let seek_acked_generation = Arc::new(AtomicU64::new(0));
         let reopen_needed = Arc::new(AtomicBool::new(false));
         if let Ok((ws, prod, rate, ch, fmt_label)) =
             crate::exclusive::wasapi::open_wasapi_exclusive_stream(
@@ -3476,6 +3703,7 @@ fn create_output_stream(
                 dsp,
                 &played_frames,
                 &seek_generation,
+                &seek_acked_generation,
                 &reopen_needed,
                 events,
             )
@@ -3492,6 +3720,7 @@ fn create_output_stream(
                     _exclusive_guard: None,
                     played_frames,
                     seek_generation,
+                    seek_acked_generation,
                     seek_target_secs: Arc::new(AtomicU64::new(0)),
                     reopen_needed,
                 },
@@ -3507,13 +3736,19 @@ fn create_output_stream(
     let exclusive_guard =
         ExclusiveDeviceGuard::acquire(device_name, target_rate, exclusive_mode, want_hw_clock);
 
+    let desired_channels: u32 = if downmix_mode == SurroundDownmixMode::DirectPassThrough {
+        source_channels.clamp(1, 8) as u32
+    } else {
+        2
+    };
+
     let preferred_config = ranges_vec
         .into_iter()
         .filter(|range| {
             target_rate >= range.min_sample_rate() && target_rate <= range.max_sample_rate()
         })
         .min_by_key(|range| {
-            let chan_diff = (range.channels() as u32).abs_diff(2);
+            let chan_diff = (range.channels() as u32).abs_diff(desired_channels);
             let fmt_rank = match range.sample_format() {
                 SampleFormat::F32 => 0,
                 SampleFormat::I32 => 1,
@@ -3601,6 +3836,7 @@ fn open_with_config(
     let (producer, consumer) = ring.split();
     let played_frames = Arc::new(AtomicU64::new(0));
     let seek_generation = Arc::new(AtomicU64::new(0));
+    let seek_acked_generation = Arc::new(AtomicU64::new(0));
     let reopen_needed = Arc::new(AtomicBool::new(false));
     let stream_paused = Arc::new(AtomicBool::new(true));
 
@@ -3619,6 +3855,7 @@ fn open_with_config(
                 dsp,
                 &played_frames,
                 &seek_generation,
+                &seek_acked_generation,
                 &stream_paused,
                 &reopen_needed,
                 events,
@@ -3662,6 +3899,7 @@ fn open_with_config(
             _exclusive_guard: Some(exclusive_guard),
             played_frames,
             seek_generation,
+            seek_acked_generation,
             seek_target_secs: Arc::new(AtomicU64::new(0)),
             reopen_needed,
         },
@@ -3738,6 +3976,7 @@ fn build_stream<T: CpalSample>(
     dsp_params: &Arc<SharedDspParams>,
     played_frames: &Arc<AtomicU64>,
     seek_generation: &Arc<AtomicU64>,
+    seek_acked_generation: &Arc<AtomicU64>,
     stream_paused: &Arc<AtomicBool>,
     reopen_needed: &Arc<AtomicBool>,
     events: &Sender<AudioEvent>,
@@ -3752,6 +3991,7 @@ fn build_stream<T: CpalSample>(
     let dsp_params = Arc::clone(dsp_params);
     let played_frames = Arc::clone(played_frames);
     let seek_generation = Arc::clone(seek_generation);
+    let seek_acked_generation = Arc::clone(seek_acked_generation);
     let stream_paused = Arc::clone(stream_paused);
     let reopen_flag = Arc::clone(reopen_needed);
     let mut callback_generation = 0;
@@ -3778,6 +4018,7 @@ fn build_stream<T: CpalSample>(
                 consumer.clear();
                 dsp.reset_state();
                 callback_generation = generation;
+                seek_acked_generation.store(generation, Ordering::Release);
             }
             if stream_paused.load(Ordering::Acquire) {
                 data.fill(T::from_float(0.0));
@@ -3830,7 +4071,9 @@ fn build_stream<T: CpalSample>(
                     if channels == 1 {
                         raw_r = raw_l;
                     }
-                    let (proc_l, proc_r) = if bp {
+                    // Bypass stereo-only DSP on discrete >2-channel output to avoid
+                    // phase/latency skew between FL/FR and C/LFE/Ls/Rs.
+                    let (proc_l, proc_r) = if bp || channels > 2 {
                         (raw_l, raw_r)
                     } else {
                         dsp.process_stereo(raw_l, raw_r)
@@ -3976,28 +4219,34 @@ pub fn downmix_multichannel_frame(
     ((raw_l * norm).clamp(-1.0, 1.0), (raw_r * norm).clamp(-1.0, 1.0))
 }
 
-/// Decodes a file (or CUE time range) to interleaved `f32` PCM for TxPlayer's pure-Rust Converter & CUE Splitter.
-pub fn decode_range_pcm_f32(
+/// Streams interleaved `f32` PCM chunks for a file (or CUE time range) directly to a callback
+/// without buffering the entire track in RAM. Respects `cue_already_applied` for DST SACD ISOs.
+pub fn stream_decode_pcm_f32<F>(
     path: &Path,
     cue_start: f64,
     cue_end: Option<f64>,
-) -> Result<(Vec<f32>, u32, usize)> {
+    mut on_chunk: F,
+) -> Result<(u32, usize)>
+where
+    F: FnMut(u32, usize, &[f32]) -> Result<()>,
+{
     let mut dec = DecoderState::open_with_cue(path, cue_start)?;
     let sr = dec.source_sample_rate;
     let ch = dec.source_channels.max(1);
-    if cue_start > 0.01 {
+    if !dec.cue_already_applied && cue_start > 0.01 {
         let _ = dec.seek(cue_start);
     }
-    let mut out = Vec::new();
+
     let mut decode_buf = None;
     let mut scratch = Vec::with_capacity(8192);
+    let mut remapped = Vec::with_capacity(8192);
     let mut errs = 0usize;
-    let mut decoded_frames = (cue_start.max(0.0) * sr as f64).round() as u64;
-    let end_frame = cue_end.map(|e| (e.max(0.0) * sr as f64).round() as u64);
+    let mut decoded_frames = 0u64;
+    let max_frames = cue_end.map(|e| ((e - cue_start).max(0.0) * sr as f64).round() as u64);
 
     loop {
-        if let Some(ef) = end_frame
-            && decoded_frames >= ef
+        if let Some(mf) = max_frames
+            && decoded_frames >= mf
         {
             break;
         }
@@ -4005,19 +4254,24 @@ pub fn decode_range_pcm_f32(
             DecodeChunk::Frames { channels, .. } => {
                 let c = channels.max(1);
                 let mut frames_in = (scratch.len() / c) as u64;
-                if let Some(ef) = end_frame
-                    && decoded_frames + frames_in > ef
+                if let Some(mf) = max_frames
+                    && decoded_frames + frames_in > mf
                 {
-                    frames_in = ef.saturating_sub(decoded_frames);
+                    frames_in = mf.saturating_sub(decoded_frames);
                 }
                 let sample_count = (frames_in as usize) * c;
-                if c == ch {
-                    out.extend_from_slice(&scratch[..sample_count]);
-                } else {
-                    for frame in scratch[..sample_count].chunks_exact(c) {
-                        for idx in 0..ch {
-                            out.push(frame.get(idx).copied().unwrap_or(0.0));
+                if sample_count > 0 {
+                    if c == ch {
+                        on_chunk(sr, ch, &scratch[..sample_count])?;
+                    } else {
+                        remapped.clear();
+                        remapped.reserve((frames_in as usize) * ch);
+                        for frame in scratch[..sample_count].chunks_exact(c) {
+                            for idx in 0..ch {
+                                remapped.push(frame.get(idx).copied().unwrap_or(0.0));
+                            }
                         }
+                        on_chunk(sr, ch, &remapped)?;
                     }
                 }
                 decoded_frames += frames_in;
@@ -4026,6 +4280,21 @@ pub fn decode_range_pcm_f32(
             DecodeChunk::Eof => break,
         }
     }
+    Ok((sr, ch))
+}
+
+/// Decodes a file (or CUE time range) to interleaved `f32` PCM for TxPlayer's pure-Rust Converter & CUE Splitter.
+#[allow(dead_code)]
+pub fn decode_range_pcm_f32(
+    path: &Path,
+    cue_start: f64,
+    cue_end: Option<f64>,
+) -> Result<(Vec<f32>, u32, usize)> {
+    let mut out = Vec::new();
+    let (sr, ch) = stream_decode_pcm_f32(path, cue_start, cue_end, |_, _, chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
     Ok((out, sr, ch))
 }
 
@@ -4119,12 +4388,15 @@ impl StreamResampler {
             .chunks(packet_channels)
             .filter(|frame| frame.len() == packet_channels)
         {
-            if packet_channels > 2
-                && self.channels == 2
-                && self.downmix_mode != SurroundDownmixMode::DirectPassThrough
-            {
-                let (l, r) =
-                    downmix_multichannel_frame(frame, self.downmix_mode, self.downmix_lfe);
+            if packet_channels > 2 && self.channels == 2 {
+                // If output device only supports 2 channels while DirectPassThrough is selected,
+                // fold down via ITU-R stereo instead of silently dropping Center/LFE/Surrounds.
+                let eff_mode = if self.downmix_mode == SurroundDownmixMode::DirectPassThrough {
+                    SurroundDownmixMode::ItuStereo
+                } else {
+                    self.downmix_mode
+                };
+                let (l, r) = downmix_multichannel_frame(frame, eff_mode, self.downmix_lfe);
                 self.pending[0].push(l);
                 self.pending[1].push(r);
                 continue;
@@ -4181,7 +4453,12 @@ impl StreamResampler {
                     }
                     self.ready.push_back(interleave(&output));
                 }
-                Err(_) => break,
+                Err(_) => {
+                    for channel in &mut self.pending {
+                        channel.clear();
+                    }
+                    break;
+                }
             }
             if available < self.chunk_size {
                 break;

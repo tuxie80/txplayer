@@ -1,8 +1,24 @@
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+
+/// Reads bytes in a loop until `buf` is completely filled or EOF is reached,
+/// preventing short reads on SMB/NFS/FUSE from desynchronizing frame alignment.
+fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
 
 /// Audio format family handled by TxPlayer's pure-Rust audiophile decoder extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +124,7 @@ impl DopFramer {
 }
 
 /// Live streaming DSD over PCM (DoP v1.1) reader for stereo DSD64 (176.4 kHz) & DSD128 (352.8 kHz) files.
+#[allow(dead_code)]
 pub struct DsdDopReader {
     file: File,
     pub info: DsdInfo,
@@ -119,6 +136,7 @@ pub struct DsdDopReader {
     dsf_block_buf: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl DsdDopReader {
     pub fn open(path: &Path) -> Result<Self> {
         let (info, _) = probe_dsd(path)?;
@@ -421,6 +439,7 @@ pub struct SacdIsoPcmDecoder {
     hist_l: Vec<u8>,
     hist_r: Vec<u8>,
     hist_pos: usize,
+    read_buf: Vec<u8>,
 }
 
 impl SacdIsoPcmDecoder {
@@ -440,6 +459,7 @@ impl SacdIsoPcmDecoder {
             hist_l: vec![0x69; nb],
             hist_r: vec![0x69; nb],
             hist_pos: 0,
+            read_buf: Vec::new(),
         })
     }
 
@@ -467,14 +487,14 @@ impl SacdIsoPcmDecoder {
         if aligned == 0 {
             return Ok(0);
         }
-        let mut raw = vec![0u8; aligned];
-        let n = self.file.read(&mut raw)?;
+        self.read_buf.resize(aligned, 0);
+        let n = read_full_or_eof(&mut self.file, &mut self.read_buf)?;
         let usable = (n / BYTES_PER_FRAME) * BYTES_PER_FRAME;
         self.cursor_byte += usable as u64;
         let frames = usable / BYTES_PER_FRAME;
         out.reserve(frames * 2);
         let nb = self.fir.num_bytes();
-        for frame_bytes in raw[..usable].as_chunks::<BYTES_PER_FRAME>().0 {
+        for frame_bytes in self.read_buf[..usable].as_chunks::<BYTES_PER_FRAME>().0 {
             for k in 0..BPC {
                 self.hist_l[self.hist_pos] = frame_bytes[k * 2];
                 self.hist_r[self.hist_pos] = frame_bytes[k * 2 + 1];
@@ -561,6 +581,9 @@ fn parse_dsf_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
         return Err(anyhow!("Missing DSF fmt chunk"));
     }
     let fmt_size = u64::from_le_bytes(fmt[4..12].try_into().unwrap());
+    if fmt_size < 52 {
+        return Err(anyhow!("Corrupt DSD chunk size"));
+    }
     let format_id = u32::from_le_bytes(fmt[16..20].try_into().unwrap());
     if format_id != 0 {
         return Err(anyhow!("Unsupported DSF format ID {format_id} (expected raw DSD)"));
@@ -576,7 +599,9 @@ fn parse_dsf_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
         ));
     }
 
-    let data_hdr_pos = chunk_size + fmt_size;
+    let data_hdr_pos = chunk_size
+        .checked_add(fmt_size)
+        .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
     file.seek(SeekFrom::Start(data_hdr_pos))?;
     let mut data_hdr = [0u8; 12];
     file.read_exact(&mut data_hdr)
@@ -585,7 +610,9 @@ fn parse_dsf_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
         return Err(anyhow!("Missing DSF data chunk"));
     }
     let data_chunk_size = u64::from_le_bytes(data_hdr[4..12].try_into().unwrap());
-    let data_offset = data_hdr_pos + 12;
+    let data_offset = data_hdr_pos
+        .checked_add(12)
+        .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
     let data_len = data_chunk_size
         .saturating_sub(12)
         .min(file_len.saturating_sub(data_offset));
@@ -620,7 +647,10 @@ fn parse_dff_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
     if &top[8..12] != b"DSD " {
         return Err(anyhow!("DFF container is not a DSD form"));
     }
-    let end_pos = (12 + form_size).min(file_len);
+    let end_pos = 12u64
+        .checked_add(form_size)
+        .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?
+        .min(file_len);
     let mut pos = 16u64;
 
     let mut sample_rate = 2_822_400_u32;
@@ -630,7 +660,7 @@ fn parse_dff_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
     let mut id3_offset = None;
     let mut id3_len = None;
 
-    while pos + 12 <= end_pos {
+    while pos.checked_add(12).is_some_and(|p| p <= end_pos) {
         file.seek(SeekFrom::Start(pos))?;
         let mut ck = [0u8; 12];
         if file.read_exact(&mut ck).is_err() {
@@ -638,16 +668,26 @@ fn parse_dff_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
         }
         let cid = &ck[0..4];
         let csize = u64::from_be_bytes(ck[4..12].try_into().unwrap());
-        let body_start = pos + 12;
-        let next_pos = body_start.saturating_add(csize).saturating_add(csize & 1);
+        let body_start = pos
+            .checked_add(12)
+            .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
+        let next_pos = body_start
+            .checked_add(csize)
+            .and_then(|v| v.checked_add(csize & 1))
+            .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
 
         match cid {
             b"PROP" => {
                 let mut prop_type = [0u8; 4];
                 if file.read_exact(&mut prop_type).is_ok() && &prop_type == b"SND " {
-                    let mut p = body_start + 4;
-                    let prop_end = (body_start + csize).min(end_pos);
-                    while p + 12 <= prop_end {
+                    let mut p = body_start
+                        .checked_add(4)
+                        .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
+                    let prop_end = body_start
+                        .checked_add(csize)
+                        .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?
+                        .min(end_pos);
+                    while p.checked_add(12).is_some_and(|q| q <= prop_end) {
                         file.seek(SeekFrom::Start(p))?;
                         let mut sub = [0u8; 12];
                         if file.read_exact(&mut sub).is_err() {
@@ -655,7 +695,9 @@ fn parse_dff_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
                         }
                         let sid = &sub[0..4];
                         let ssize = u64::from_be_bytes(sub[4..12].try_into().unwrap());
-                        let sbody = p + 12;
+                        let sbody = p
+                            .checked_add(12)
+                            .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
                         match sid {
                             b"FS  " if ssize >= 4 => {
                                 let mut b = [0u8; 4];
@@ -680,7 +722,14 @@ fn parse_dff_header(file: &mut File, file_len: u64) -> Result<DsdInfo> {
                             }
                             _ => {}
                         }
-                        p = sbody.saturating_add(ssize).saturating_add(ssize & 1);
+                        let next_p = sbody
+                            .checked_add(ssize)
+                            .and_then(|v| v.checked_add(ssize & 1))
+                            .ok_or_else(|| anyhow!("Corrupt DSD chunk size"))?;
+                        if next_p <= p {
+                            break;
+                        }
+                        p = next_p;
                     }
                 }
             }
@@ -971,6 +1020,7 @@ pub struct RawCdBinDecoder {
     pub total_frames: u64,
     frame_cursor: u64,
     big_endian: bool,
+    read_buf: Vec<u8>,
 }
 
 impl RawCdBinDecoder {
@@ -983,6 +1033,7 @@ impl RawCdBinDecoder {
             total_frames: bytes / 4,
             frame_cursor: 0,
             big_endian,
+            read_buf: Vec::new(),
         })
     }
 
@@ -1004,12 +1055,12 @@ impl RawCdBinDecoder {
         if take == 0 {
             return Ok(0);
         }
-        let mut buf = vec![0u8; take * 4];
-        let n = self.file.read(&mut buf)?;
+        self.read_buf.resize(take * 4, 0);
+        let n = read_full_or_eof(&mut self.file, &mut self.read_buf)?;
         let actual_frames = n / 4;
         out.reserve(actual_frames * 2);
         let inv = 1.0_f32 / 32768.0;
-        for &chunk in buf[..actual_frames * 4].as_chunks::<2>().0 {
+        for &chunk in self.read_buf[..actual_frames * 4].as_chunks::<2>().0 {
             let s = if self.big_endian {
                 i16::from_be_bytes(chunk)
             } else {
@@ -1022,6 +1073,21 @@ impl RawCdBinDecoder {
     }
 }
 
+/// Removes ID3v2 unsynchronization padding (`0xFF 0x00` -> `0xFF`).
+fn deunsync_id3(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        if bytes[i] == 0xFF && i + 1 < bytes.len() && bytes[i + 1] == 0x00 {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Minimal pure-Rust ID3v2.3 / ID3v2.4 parser for embedded `.dsf` / `.dff` metadata & cover art.
 fn parse_id3v2(data: &[u8], out: &mut DsdTags) {
     if data.len() < 10 || &data[0..3] != b"ID3" {
@@ -1032,35 +1098,55 @@ fn parse_id3v2(data: &[u8], out: &mut DsdTags) {
         return;
     }
     let flags = data[5];
+    let tag_unsync = (flags & 0x80) != 0;
     let tag_size = syncsafe_u32(&data[6..10]) as usize;
-    let end = (10 + tag_size).min(data.len());
-    let mut pos = 10usize;
+    let raw_end = (10 + tag_size).min(data.len());
+    // In ID3v2.3, unsynchronization applies to the entire tag body after the 10-byte header.
+    let tag_body: Cow<'_, [u8]> = if ver == 3 && tag_unsync {
+        Cow::Owned(deunsync_id3(&data[10..raw_end]))
+    } else {
+        Cow::Borrowed(&data[10..raw_end])
+    };
+    let end = tag_body.len();
+    let mut pos = 0usize;
     // Skip optional extended header
     if (flags & 0x40) != 0 && pos + 4 <= end {
         let ext_sz = if ver == 4 {
-            syncsafe_u32(&data[pos..pos + 4]) as usize
+            syncsafe_u32(&tag_body[pos..pos + 4]) as usize
         } else {
-            u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize + 4
+            u32::from_be_bytes(tag_body[pos..pos + 4].try_into().unwrap()) as usize + 4
         };
         pos = pos.saturating_add(ext_sz);
     }
 
     while pos + 10 <= end {
-        let fid = &data[pos..pos + 4];
+        let fid = &tag_body[pos..pos + 4];
         if fid == [0, 0, 0, 0] {
             break;
         }
         let fsize = if ver == 4 {
-            syncsafe_u32(&data[pos + 4..pos + 8]) as usize
+            syncsafe_u32(&tag_body[pos + 4..pos + 8]) as usize
         } else {
-            u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize
+            u32::from_be_bytes(tag_body[pos + 4..pos + 8].try_into().unwrap()) as usize
         };
+        let frame_flags_lo = tag_body[pos + 9];
         let body_start = pos + 10;
         let body_end = body_start.saturating_add(fsize).min(end);
         if fsize == 0 || body_end <= body_start {
             break;
         }
-        let body = &data[body_start..body_end];
+        let mut raw_body = &tag_body[body_start..body_end];
+        if ver == 4 && (frame_flags_lo & 0x01) != 0 && raw_body.len() >= 4 {
+            // Skip 4-byte ID3v2.4 Data Length Indicator
+            raw_body = &raw_body[4..];
+        }
+        let decoded_body: Cow<'_, [u8]> = if ver == 4 && (tag_unsync || (frame_flags_lo & 0x02) != 0)
+        {
+            Cow::Owned(deunsync_id3(raw_body))
+        } else {
+            Cow::Borrowed(raw_body)
+        };
+        let body = decoded_body.as_ref();
         match fid {
             b"TIT2" => out.title = decode_id3_text(body),
             b"TPE1" => out.artist = decode_id3_text(body),
@@ -1181,9 +1267,65 @@ fn parse_id3_apic(body: &[u8]) -> Option<(Vec<u8>, String)> {
     ))
 }
 
+#[cfg(unix)]
+fn is_executable_binary(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_binary(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Safely resolves `sacd_extract` from standard system directories or absolute PATH entries
+/// (never searching the current working directory).
+fn find_sacd_extract() -> Option<PathBuf> {
+    for candidate in [
+        "/opt/homebrew/bin/sacd_extract",
+        "/usr/local/bin/sacd_extract",
+        "/usr/bin/sacd_extract",
+    ] {
+        let p = PathBuf::from(candidate);
+        if is_executable_binary(&p) {
+            return Some(p);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let direct = dir.join("sacd_extract");
+        if is_executable_binary(&direct) {
+            return Some(direct);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("sacd_extract.{ext}"));
+                if is_executable_binary(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+struct StagingDirGuard(PathBuf);
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Seamless on-the-fly decoder for **DST-compressed SACD `.iso`** discs using `sacd_extract`.
-/// Extracts and caches the requested stereo track as `.dsf` in `<temp>/txplayer_sacd_cache/`
-/// and plays it through TxPlayer's pure-Rust 64-bit Blackman-Harris LUT FIR `DsdPcmDecoder`.
+/// Extracts into a unique staging directory and atomically renames the completed `.dsf` into
+/// `<temp>/txplayer_sacd_cache/` so interrupted extractions never leave corrupt cache entries.
 pub fn open_sacd_dst_pcm_decoder(
     iso_path: &Path,
     cue_start_secs: f64,
@@ -1211,12 +1353,13 @@ pub fn open_sacd_dst_pcm_decoder(
         track_num = idx + 1;
     }
 
-    let cache_dir = std::env::temp_dir()
-        .join("txplayer_sacd_cache")
-        .join(format!("{disc_hash}_t{track_num:02}"));
-    let _ = std::fs::create_dir_all(&cache_dir);
+    let cache_root = std::env::temp_dir().join("txplayer_sacd_cache");
+    let cache_dir = cache_root.join(format!("{disc_hash}_t{track_num:02}"));
 
-    let find_dsf = |dir: &Path| -> Option<std::path::PathBuf> {
+    let find_dsf = |dir: &Path| -> Option<PathBuf> {
+        if !dir.exists() {
+            return None;
+        }
         walkdir::WalkDir::new(dir)
             .max_depth(3)
             .into_iter()
@@ -1233,19 +1376,31 @@ pub fn open_sacd_dst_pcm_decoder(
         return Ok((DsdPcmDecoder::open(&cached)?, true));
     }
 
-    let output = Command::new("sacd_extract")
+    let sacd_bin = find_sacd_extract().ok_or_else(|| {
+        anyhow!(
+            "SACD ISO uses DST compression — install `sacd_extract` on your PATH for automatic on-the-fly playback"
+        )
+    })?;
+
+    let staging_dir = cache_root.join(format!(
+        ".staging_{disc_hash}_t{track_num:02}_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("Creating SACD staging dir {}", staging_dir.display()))?;
+    let _staging_guard = StagingDirGuard(staging_dir.clone());
+
+    let abs_iso = std::fs::canonicalize(iso_path).unwrap_or_else(|_| iso_path.to_path_buf());
+    let output = Command::new(&sacd_bin)
         .args(["-2", "-s", "-c", "-t", &track_num.to_string(), "-i"])
-        .arg(iso_path)
-        .current_dir(&cache_dir)
+        .arg(&abs_iso)
+        .current_dir(&staging_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|_| {
-            anyhow!(
-                "SACD ISO uses DST compression — install `sacd_extract` on your PATH for automatic on-the-fly playback"
-            )
-        })?;
+        .with_context(|| format!("Running {}", sacd_bin.display()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1255,9 +1410,19 @@ pub fn open_sacd_dst_pcm_decoder(
         ));
     }
 
-    let extracted = find_dsf(&cache_dir)
+    let extracted = find_dsf(&staging_dir)
         .ok_or_else(|| anyhow!("sacd_extract completed but produced no .dsf for track {track_num}"))?;
-    Ok((DsdPcmDecoder::open(&extracted)?, true))
+    std::fs::create_dir_all(&cache_dir)
+        .with_context(|| format!("Creating SACD cache dir {}", cache_dir.display()))?;
+    let file_name = extracted
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("track.dsf"));
+    let final_path = cache_dir.join(file_name);
+    if std::fs::rename(&extracted, &final_path).is_err() && !final_path.exists() {
+        std::fs::copy(&extracted, &final_path)
+            .with_context(|| format!("Moving extracted DSF to {}", final_path.display()))?;
+    }
+    Ok((DsdPcmDecoder::open(&final_path)?, true))
 }
 
 #[cfg(test)]
@@ -1526,5 +1691,118 @@ mod tests {
             snr_db > 66.0,
             "Expected clean >66 dB SNR on 2nd-order sigma-delta DSD64 1 kHz sine, got {snr_db:.1} dB"
         );
+    }
+
+    #[test]
+    fn dsf_and_dff_headers_reject_u64_chunk_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "txplayer_dsd_overflow_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) DSF with chunk_size = 28, fmt_size = u64::MAX -> chunk_size + fmt_size overflows
+        let dsf_path = dir.join("overflow.dsf");
+        let mut dsf = Vec::new();
+        dsf.extend_from_slice(b"DSD ");
+        dsf.extend_from_slice(&28u64.to_le_bytes());
+        dsf.extend_from_slice(&128u64.to_le_bytes());
+        dsf.extend_from_slice(&0u64.to_le_bytes());
+        dsf.extend_from_slice(b"fmt ");
+        dsf.extend_from_slice(&u64::MAX.to_le_bytes());
+        dsf.extend_from_slice(&1u32.to_le_bytes());
+        dsf.extend_from_slice(&0u32.to_le_bytes());
+        dsf.extend_from_slice(&2u32.to_le_bytes());
+        dsf.extend_from_slice(&2u32.to_le_bytes());
+        dsf.extend_from_slice(&2_822_400u32.to_le_bytes());
+        dsf.extend_from_slice(&1u32.to_le_bytes());
+        dsf.extend_from_slice(&1024u64.to_le_bytes());
+        dsf.extend_from_slice(&4096u32.to_le_bytes());
+        dsf.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&dsf_path, &dsf).unwrap();
+        let err_dsf = probe_dsd(&dsf_path).unwrap_err();
+        assert!(
+            err_dsf.to_string().contains("Corrupt DSD chunk size"),
+            "expected overflow error on DSF, got: {err_dsf}"
+        );
+
+        // 2) DFF with form_size = u64::MAX -> 12 + form_size overflows
+        let dff_path = dir.join("overflow.dff");
+        let mut dff = Vec::new();
+        dff.extend_from_slice(b"FRM8");
+        dff.extend_from_slice(&u64::MAX.to_be_bytes());
+        dff.extend_from_slice(b"DSD ");
+        std::fs::write(&dff_path, &dff).unwrap();
+        let err_dff = probe_dsd(&dff_path).unwrap_err();
+        assert!(
+            err_dff.to_string().contains("Corrupt DSD chunk size"),
+            "expected overflow error on DFF, got: {err_dff}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_full_or_eof_reassembles_fragmented_short_reads() {
+        struct ShortReader {
+            data: Vec<u8>,
+            pos: usize,
+            max_step: usize,
+        }
+        impl Read for ShortReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let rem = self.data.len().saturating_sub(self.pos);
+                if rem == 0 {
+                    return Ok(0);
+                }
+                let take = rem.min(buf.len()).min(self.max_step);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let payload: Vec<u8> = (0u8..25).collect();
+        let mut r = ShortReader {
+            data: payload.clone(),
+            pos: 0,
+            max_step: 3,
+        };
+        let mut out = vec![0u8; 16];
+        let n1 = read_full_or_eof(&mut r, &mut out).unwrap();
+        assert_eq!(n1, 16);
+        assert_eq!(&out, &payload[..16]);
+
+        let mut tail = vec![0u8; 16];
+        let n2 = read_full_or_eof(&mut r, &mut tail).unwrap();
+        assert_eq!(n2, 9);
+        assert_eq!(&tail[..9], &payload[16..]);
+    }
+
+    #[test]
+    fn parse_id3v2_deunsynchronizes_unsynced_payload() {
+        // ID3v2.3 with unsync flag 0x80 and a UTF-16 LE BOM (0xFF 0xFE -> unsynced as 0xFF 0x00 0xFE)
+        // Payload: enc=1, BOM=FF FE, 'A'=41 00, 'B'=42 00 -> raw unsynced bytes: 01 FF 00 FE 41 00 42 00
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"TIT2");
+        frame.extend_from_slice(&7u32.to_be_bytes()); // de-unsynced length: 1 + 2 + 4 = 7
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[0x01, 0xFF, 0x00, 0xFE, 0x41, 0x00, 0x42, 0x00]);
+
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3\x03\x00\x80");
+        let sz = frame.len();
+        tag.extend_from_slice(&[
+            ((sz >> 21) & 0x7f) as u8,
+            ((sz >> 14) & 0x7f) as u8,
+            ((sz >> 7) & 0x7f) as u8,
+            (sz & 0x7f) as u8,
+        ]);
+        tag.extend_from_slice(&frame);
+
+        let mut tags = DsdTags::default();
+        parse_id3v2(&tag, &mut tags);
+        assert_eq!(tags.title.as_deref(), Some("AB"));
     }
 }

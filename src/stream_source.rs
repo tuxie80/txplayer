@@ -23,7 +23,7 @@ use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptio
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use crate::lan_audio::LiveMetaHub;
+use crate::lan_audio::{LiveMetaHub, connect_tcp_with_timeout};
 
 /// Pure-Rust RFC 1321 MD5 digest (hex lowercase), shared by Subsonic token auth & Last.fm `api_sig`.
 pub fn md5_hex(input: &[u8]) -> String {
@@ -115,25 +115,25 @@ pub fn builtin_radio_stations() -> Vec<RadioStation> {
     vec![
         RadioStation {
             name: "Radio Paradise — Main Mix (FLAC)".into(),
-            url: "http://stream.radioparadise.com/flac".into(),
+            url: "https://stream.radioparadise.com/flac".into(),
             genre: "Eclectic / Audiophile".into(),
             quality: "FLAC 16/44.1".into(),
         },
         RadioStation {
             name: "Radio Paradise — Mellow Mix (FLAC)".into(),
-            url: "http://stream.radioparadise.com/mellow-flac".into(),
+            url: "https://stream.radioparadise.com/mellow-flac".into(),
             genre: "Acoustic / Chill".into(),
             quality: "FLAC 16/44.1".into(),
         },
         RadioStation {
             name: "Radio Paradise — Rock Mix (FLAC)".into(),
-            url: "http://stream.radioparadise.com/rock-flac".into(),
+            url: "https://stream.radioparadise.com/rock-flac".into(),
             genre: "Classic & Modern Rock".into(),
             quality: "FLAC 16/44.1".into(),
         },
         RadioStation {
             name: "Radio Paradise — Global Mix (FLAC)".into(),
-            url: "http://stream.radioparadise.com/global-flac".into(),
+            url: "https://stream.radioparadise.com/global-flac".into(),
             genre: "World / Global".into(),
             quality: "FLAC 16/44.1".into(),
         },
@@ -188,33 +188,53 @@ struct ParsedUrl {
     path_and_query: String,
 }
 
-fn parse_url(url: &str) -> Result<ParsedUrl> {
-    let trimmed = url.trim();
-    let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(anyhow!("URL must start with http:// or https:// ({url})"));
+fn parse_url(raw: &str) -> Result<ParsedUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(anyhow!("Invalid control characters in URL"));
+    }
+    let parsed = url::Url::parse(trimmed).with_context(|| format!("Malformed URL: {raw}"))?;
+    let https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        scheme => {
+            return Err(anyhow!(
+                "URL must start with http:// or https:// (got {scheme}://)"
+            ));
+        }
     };
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let default_port = if https { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') => (h.to_string(), p.parse::<u16>().unwrap_or(default_port)),
-        _ => (authority.to_string(), default_port),
-    };
-    if host.is_empty() {
-        return Err(anyhow!("Empty host in URL: {url}"));
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow!("Empty host in URL: {raw}"))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow!("Missing port in URL: {raw}"))?;
+    let mut path_and_query = parsed.path().to_string();
+    if path_and_query.is_empty() {
+        path_and_query.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
     }
     Ok(ParsedUrl {
         https,
         host,
         port,
-        path_and_query: path_and_query.to_string(),
+        path_and_query,
     })
+}
+
+fn parse_http_status_code(status_line: &str) -> Option<u16> {
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/") && proto != "ICY" {
+        return None;
+    }
+    let code = parts.next()?.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
 }
 
 enum NetStream {
@@ -261,18 +281,26 @@ fn connect_http_stream(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<HttpStreamConnect> {
+    let has_crlf = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    for (k, v) in extra_headers {
+        if has_crlf(k) || has_crlf(v) {
+            return Err(anyhow!("Invalid control characters in HTTP request header"));
+        }
+    }
+
     let mut current_url = url.to_string();
     for _redirect in 0..6 {
         let parsed = parse_url(&current_url)?;
         let addr = format!("{}:{}", parsed.host, parsed.port);
-        let tcp = TcpStream::connect(&addr).with_context(|| format!("Connecting to {addr}"))?;
+        let tcp = connect_tcp_with_timeout(&addr, timeout)?;
         let _ = tcp.set_read_timeout(Some(timeout));
         let _ = tcp.set_write_timeout(Some(timeout));
 
         let mut stream = if parsed.https {
             let connector = TlsConnector::new().context("Initializing TLS")?;
+            let tls_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
             let tls = connector
-                .connect(&parsed.host, tcp)
+                .connect(tls_host, tcp)
                 .with_context(|| format!("TLS handshake failed with {}", parsed.host))?;
             NetStream::Tls(Box::new(tls))
         } else {
@@ -286,7 +314,7 @@ fn connect_http_stream(
             format!("{}:{}", parsed.host, parsed.port)
         };
         let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: TxPlayer/1.12\r\nAccept: */*\r\nConnection: close\r\n",
+            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: TxPlayer/1.13\r\nAccept: */*\r\nConnection: close\r\n",
             parsed.path_and_query
         );
         for (k, v) in extra_headers {
@@ -316,11 +344,8 @@ fn connect_http_stream(
         let leftover = hdr_buf[end_pos + 4..].to_vec();
 
         let status_line = hdr_text.lines().next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(200);
+        let status_code = parse_http_status_code(status_line)
+            .ok_or_else(|| anyhow!("Unparseable HTTP status line from {addr}: {status_line}"))?;
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = hdr_text.lines().find_map(|l| {
@@ -330,16 +355,21 @@ fn connect_http_stream(
                     .then(|| v.trim().to_string())
             })
         {
-            if loc.starts_with("http://") || loc.starts_with("https://") {
-                current_url = loc;
-            } else {
-                let scheme = if parsed.https { "https" } else { "http" };
-                current_url = format!("{scheme}://{host_hdr}{loc}");
+            if loc.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(anyhow!("Invalid control characters in HTTP Location header"));
             }
+            let base = url::Url::parse(&current_url).context("Parsing redirect base URL")?;
+            let resolved = base.join(&loc).context("Resolving HTTP redirect Location")?;
+            // Refuse HTTPS -> HTTP downgrade redirects to protect credentials and stream integrity
+            if parsed.https && resolved.scheme() != "https" {
+                return Err(anyhow!("Refusing insecure HTTPS -> HTTP redirect"));
+            }
+            current_url = resolved.to_string();
             continue;
         }
         if status_code >= 400 {
-            return Err(anyhow!("HTTP {status_code} from {current_url}"));
+            let safe_url = current_url.split('?').next().unwrap_or(&current_url);
+            return Err(anyhow!("HTTP {status_code} from {safe_url}"));
         }
 
         let mut icy_metaint = None;
@@ -362,10 +392,12 @@ fn connect_http_stream(
     Err(anyhow!("Too many HTTP redirects for {url}"))
 }
 
-/// Performs an HTTP/HTTPS GET and returns the full response body (handles chunked transfer encoding).
+/// Performs an HTTP/HTTPS GET and returns the full response body (bounded to 8 MiB, handles chunked encoding).
 pub fn http_get_body(url: &str, timeout: Duration) -> Result<Vec<u8>> {
-    let (mut stream, hdr_text, mut body, _, _, _) = connect_http_stream(url, &[], timeout)?;
-    let _ = stream.read_to_end(&mut body);
+    const MAX_GET_BODY: u64 = 8 * 1024 * 1024;
+    let (stream, hdr_text, mut body, _, _, _) = connect_http_stream(url, &[], timeout)?;
+    let remaining = MAX_GET_BODY.saturating_sub(body.len() as u64);
+    let _ = stream.take(remaining).read_to_end(&mut body);
     let is_chunked = hdr_text
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
@@ -376,7 +408,7 @@ pub fn http_get_body(url: &str, timeout: Duration) -> Result<Vec<u8>> {
     }
 }
 
-/// Performs an HTTP/HTTPS POST with custom headers and body.
+/// Performs an HTTP/HTTPS POST with custom headers and body (bounded response to 2 MiB).
 pub fn http_post_body(
     url: &str,
     content_type: &str,
@@ -384,16 +416,27 @@ pub fn http_post_body(
     payload: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String)> {
+    const MAX_POST_BODY: u64 = 2 * 1024 * 1024;
     let parsed = parse_url(url)?;
+    let has_crlf = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    if has_crlf(&parsed.host) || has_crlf(&parsed.path_and_query) || has_crlf(content_type) {
+        return Err(anyhow!("Invalid control characters in HTTP POST request"));
+    }
+    for (k, v) in extra_headers {
+        if has_crlf(k) || has_crlf(v) {
+            return Err(anyhow!("Invalid control characters in HTTP POST header"));
+        }
+    }
     let addr = format!("{}:{}", parsed.host, parsed.port);
-    let tcp = TcpStream::connect(&addr).with_context(|| format!("Connecting to {addr}"))?;
+    let tcp = connect_tcp_with_timeout(&addr, timeout)?;
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
 
     let mut stream = if parsed.https {
         let connector = TlsConnector::new().context("Initializing TLS")?;
+        let tls_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
         let tls = connector
-            .connect(&parsed.host, tcp)
+            .connect(tls_host, tcp)
             .with_context(|| format!("TLS handshake failed with {}", parsed.host))?;
         NetStream::Tls(Box::new(tls))
     } else {
@@ -406,7 +449,7 @@ pub fn http_post_body(
         format!("{}:{}", parsed.host, parsed.port)
     };
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: TxPlayer/1.12\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "POST {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: TxPlayer/1.13\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         parsed.path_and_query,
         payload.len()
     );
@@ -421,7 +464,7 @@ pub fn http_post_body(
     stream.flush()?;
 
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
+    let _ = stream.take(MAX_POST_BODY).read_to_end(&mut raw);
     let text = String::from_utf8_lossy(&raw);
     let status = text
         .lines()
@@ -673,6 +716,7 @@ impl HttpStreamDecoder {
     }
 
     fn open_ffmpeg_stream(url: &str, sym_err: Option<anyhow::Error>) -> Result<Self> {
+        let validated = validate_stream_http_url(url)?;
         let ffmpeg_bin = crate::tagger::find_ffmpeg()
             .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
         let mut child = Command::new(ffmpeg_bin)
@@ -680,12 +724,14 @@ impl HttpStreamDecoder {
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-protocol_whitelist",
+                "http,https,tcp,tls",
                 "-reconnect",
                 "1",
                 "-reconnect_streamed",
                 "1",
                 "-i",
-                url,
+                &validated,
                 "-f",
                 "f32le",
                 "-ac",
@@ -808,7 +854,7 @@ pub struct SubsonicConfig {
     pub server_url: String,
     #[serde(default)]
     pub username: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub password: String,
 }
 
@@ -846,8 +892,35 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+fn validate_stream_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(anyhow!("Invalid stream URL"));
+    }
+    let parsed = url::Url::parse(trimmed).context("Parsing stream URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow!("Only http:// and https:// stream URLs are allowed"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(anyhow!("Stream URL missing host"));
+    }
+    Ok(parsed.to_string())
+}
+
+fn generate_subsonic_salt() -> String {
+    use rand::Rng;
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    (0..16)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
 fn subsonic_auth_query(cfg: &SubsonicConfig) -> String {
-    let salt = "txp7880";
+    let salt = generate_subsonic_salt();
     let token = md5_hex(format!("{}{salt}", cfg.password).as_bytes());
     format!(
         "u={}&t={token}&s={salt}&v=1.16.1&c=TxPlayer&f=json",
@@ -1054,16 +1127,57 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_subsonic_stream_url_with_salted_token() {
+    fn builds_valid_subsonic_stream_url_with_random_salted_token() {
         let cfg = SubsonicConfig {
             server_url: "https://music.local:4533/".into(),
             username: "tuxie".into(),
             password: "secret".into(),
         };
-        let url = subsonic_stream_url(&cfg, "song-42");
-        assert!(url.starts_with("https://music.local:4533/rest/stream.view?id=song-42&format=raw&"));
-        assert!(url.contains("u=tuxie"));
-        assert!(url.contains("s=txp7880"));
-        assert!(url.contains("c=TxPlayer"));
+        let url1 = subsonic_stream_url(&cfg, "song-42");
+        let url2 = subsonic_stream_url(&cfg, "song-42");
+        assert!(url1.starts_with("https://music.local:4533/rest/stream.view?id=song-42&format=raw&"));
+        assert!(url1.contains("u=tuxie"));
+        assert!(url1.contains("&s="));
+        assert!(url1.contains("c=TxPlayer"));
+        assert_ne!(url1, url2, "Subsonic auth must use a fresh random salt per request");
+
+        assert!(validate_stream_http_url("https://stream.example/live.m3u8").is_ok());
+        assert!(validate_stream_http_url("file:///etc/passwd").is_err());
+        assert!(validate_stream_http_url("-i").is_err());
+    }
+
+    #[test]
+    fn parse_url_handles_ipv6_and_rejects_malformed_urls() {
+        let v6 = parse_url("http://[::1]:8080/live?quality=flac").expect("parse IPv6 URL");
+        assert!(!v6.https);
+        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.path_and_query, "/live?quality=flac");
+
+        let v6_tls = parse_url("https://[fe80::1]/stream").expect("parse IPv6 HTTPS URL");
+        assert!(v6_tls.https);
+        assert_eq!(v6_tls.host, "[fe80::1]");
+        assert_eq!(v6_tls.port, 443);
+        assert_eq!(v6_tls.path_and_query, "/stream");
+
+        assert!(parse_url("ftp://example.com/file").is_err());
+        assert!(parse_url("http://:8080/missing-host").is_err());
+        assert!(parse_url("http://[::1:8080/unclosed").is_err());
+        assert!(parse_url("http://example.com/a\r\nb").is_err());
+        assert!(parse_url("not a url").is_err());
+
+        assert_eq!(parse_http_status_code("HTTP/1.1 200 OK"), Some(200));
+        assert_eq!(parse_http_status_code("ICY 200 OK"), Some(200));
+        assert_eq!(parse_http_status_code("GARBAGE"), None);
+        assert_eq!(parse_http_status_code("HTTP/1.1 notanumber"), None);
+
+        for st in builtin_radio_stations() {
+            assert!(
+                st.url.starts_with("https://"),
+                "builtin radio station '{}' should use HTTPS: {}",
+                st.name,
+                st.url
+            );
+        }
     }
 }

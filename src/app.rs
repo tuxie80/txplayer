@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,10 @@ use crate::watcher::FolderWatcher;
 const SIDEBAR_WIDTH: f32 = 224.0;
 const TRANSPORT_HEIGHT: f32 = 96.0;
 const WAVEFORM_BINS: usize = 160;
+const MAX_ARTWORK_CACHE: usize = 384;
+const MAX_WAVEFORM_CACHE: usize = 256;
+const MAX_ANALYSIS_CACHE: usize = 512;
+const MAX_PALETTE_TRACK_MATCHES: usize = 64;
 
 pub const COMPACT_WIDTH: f32 = 520.0;
 pub const COMPACT_COLLAPSED_HEIGHT: f32 = 210.0;
@@ -218,7 +223,9 @@ struct ArtworkGalleryModal {
     pdfs: Vec<PathBuf>,
     selected_idx: usize,
     loaded_path: Option<PathBuf>,
+    loading_path: Option<PathBuf>,
     texture: Option<TextureHandle>,
+    tex_rx: Option<crossbeam_channel::Receiver<(PathBuf, Option<ColorImage>)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,7 +317,7 @@ struct Preferences {
     visualizer_sensitivity: f32,
     #[serde(default)]
     linear_volume: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     acoustid_api_key: String,
     #[serde(default)]
     plugins: PluginConfig,
@@ -404,10 +411,14 @@ impl SessionState {
     }
 
     fn save(&self) {
-        let dir = crate::library::data_directory();
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(data) = serde_json::to_vec(self) {
-            let _ = std::fs::write(dir.join("session.json"), data);
+        let path = crate::library::data_directory().join("session.json");
+        match serde_json::to_vec(self) {
+            Ok(data) => {
+                if let Err(e) = crate::platform::atomic_write_bytes(&path, &data) {
+                    crate::debug_log::error(format!("Failed to save session.json: {e}"));
+                }
+            }
+            Err(e) => crate::debug_log::error(format!("Failed to serialize session.json: {e}")),
         }
     }
 }
@@ -455,18 +466,69 @@ impl Default for Preferences {
 
 impl Preferences {
     fn load() -> Self {
-        std::fs::read(crate::library::data_directory().join("preferences.json"))
+        let mut prefs: Self = std::fs::read(crate::library::data_directory().join("preferences.json"))
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut migrated = false;
+        migrated |= crate::secrets::hydrate_or_migrate(
+            crate::secrets::KEY_ACOUSTID_API_KEY,
+            &mut prefs.acoustid_api_key,
+        );
+        migrated |= crate::secrets::hydrate_or_migrate(
+            crate::secrets::KEY_SUBSONIC_PASSWORD,
+            &mut prefs.plugins.subsonic.password,
+        );
+        migrated |= crate::secrets::hydrate_or_migrate(
+            crate::secrets::KEY_LISTENBRAINZ_TOKEN,
+            &mut prefs.plugins.scrobble.listenbrainz_token,
+        );
+        migrated |= crate::secrets::hydrate_or_migrate(
+            crate::secrets::KEY_LASTFM_API_SECRET,
+            &mut prefs.plugins.scrobble.lastfm_api_secret,
+        );
+        migrated |= crate::secrets::hydrate_or_migrate(
+            crate::secrets::KEY_LASTFM_SESSION_KEY,
+            &mut prefs.plugins.scrobble.lastfm_session_key,
+        );
+        if migrated {
+            // Immediately rewrite preferences.json so legacy plaintext credentials are scrubbed from disk.
+            prefs.save_file_only();
+        }
+        prefs
+    }
+
+    fn save_file_only(&self) {
+        let path = crate::library::data_directory().join("preferences.json");
+        match serde_json::to_vec(self) {
+            Ok(data) => {
+                if let Err(e) = crate::platform::atomic_write_bytes(&path, &data) {
+                    crate::debug_log::error(format!("Failed to save preferences.json: {e}"));
+                }
+            }
+            Err(e) => crate::debug_log::error(format!("Failed to serialize preferences.json: {e}")),
+        }
     }
 
     fn save(&self) {
-        let directory = crate::library::data_directory();
-        let _ = std::fs::create_dir_all(&directory);
-        if let Ok(data) = serde_json::to_vec(self) {
-            let _ = std::fs::write(directory.join("preferences.json"), data);
-        }
+        crate::secrets::save_secret(crate::secrets::KEY_ACOUSTID_API_KEY, &self.acoustid_api_key);
+        crate::secrets::save_secret(
+            crate::secrets::KEY_SUBSONIC_PASSWORD,
+            &self.plugins.subsonic.password,
+        );
+        crate::secrets::save_secret(
+            crate::secrets::KEY_LISTENBRAINZ_TOKEN,
+            &self.plugins.scrobble.listenbrainz_token,
+        );
+        crate::secrets::save_secret(
+            crate::secrets::KEY_LASTFM_API_SECRET,
+            &self.plugins.scrobble.lastfm_api_secret,
+        );
+        crate::secrets::save_secret(
+            crate::secrets::KEY_LASTFM_SESSION_KEY,
+            &self.plugins.scrobble.lastfm_session_key,
+        );
+        self.save_file_only();
     }
 }
 
@@ -640,6 +702,94 @@ struct VisibleCacheKey {
     search: String,
 }
 
+impl VisibleCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        library_rev: u64,
+        queue_rev: u64,
+        active_lib_id: u64,
+        view: View,
+        folder_filter: Option<&PathBuf>,
+        album_filter: Option<&(String, String)>,
+        artist_filter: Option<&String>,
+        composer_filter: Option<&String>,
+        work_filter: Option<&String>,
+        genre_filter: Option<&String>,
+        label_filter: Option<&String>,
+        year_filter: Option<&String>,
+        quality_filter: QualityFilter,
+        sort: SortMode,
+        sort_ascending: bool,
+        search: &str,
+    ) -> bool {
+        self.library_rev == library_rev
+            && self.queue_rev == queue_rev
+            && self.active_lib_id == active_lib_id
+            && self.view == view
+            && self.quality_filter == quality_filter
+            && self.sort == sort
+            && self.sort_ascending == sort_ascending
+            && self.search == search
+            && self.folder_filter.as_ref() == folder_filter
+            && self.album_filter.as_ref() == album_filter
+            && self.artist_filter.as_ref() == artist_filter
+            && self.composer_filter.as_ref() == composer_filter
+            && self.work_filter.as_ref() == work_filter
+            && self.genre_filter.as_ref() == genre_filter
+            && self.label_filter.as_ref() == label_filter
+            && self.year_filter.as_ref() == year_filter
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PaletteCacheKey {
+    library_rev: u64,
+    active_lib_id: u64,
+    query: String,
+    compact_mode: bool,
+    stop_after_current: bool,
+    queue_len: usize,
+    has_undo: bool,
+    dsp_enabled: bool,
+    has_current: bool,
+    has_loop: bool,
+    lan_remote_running: bool,
+    txlink_running: bool,
+}
+
+impl PaletteCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        library_rev: u64,
+        active_lib_id: u64,
+        query: &str,
+        compact_mode: bool,
+        stop_after_current: bool,
+        queue_len: usize,
+        has_undo: bool,
+        dsp_enabled: bool,
+        has_current: bool,
+        has_loop: bool,
+        lan_remote_running: bool,
+        txlink_running: bool,
+    ) -> bool {
+        self.library_rev == library_rev
+            && self.active_lib_id == active_lib_id
+            && self.compact_mode == compact_mode
+            && self.stop_after_current == stop_after_current
+            && self.queue_len == queue_len
+            && self.has_undo == has_undo
+            && self.dsp_enabled == dsp_enabled
+            && self.has_current == has_current
+            && self.has_loop == has_loop
+            && self.lan_remote_running == lan_remote_running
+            && self.txlink_running == txlink_running
+            && self.query == query
+    }
+}
+
 pub struct TxPlayerApp {
     audio: AudioHandle,
     visual_tap: Arc<VisualTap>,
@@ -718,6 +868,9 @@ pub struct TxPlayerApp {
     cached_most_played_count: usize,
     cached_top_rated_count: usize,
     cached_folder_counts: HashMap<PathBuf, usize>,
+    cached_library_stats: Option<(u64, u64, crate::library::LibraryStats)>,
+    cached_palette_key: Option<PaletteCacheKey>,
+    cached_palette_entries: Vec<PaletteEntry>,
 
     // Multi-track selection, drag-and-drop reordering & undo/redo state
     selected_tracks: HashSet<u64>,
@@ -745,6 +898,7 @@ pub struct TxPlayerApp {
     shuffle: bool,
     repeat: RepeatMode,
     preferred_device: Option<String>,
+    cached_default_device: Option<String>,
     available_devices: Vec<String>,
     show_device_picker: bool,
     device_btn_rect: Option<Rect>,
@@ -757,22 +911,29 @@ pub struct TxPlayerApp {
     bitrate: Option<u32>,
     variable_bitrate: bool,
 
-    // Acoustic waveform cache + async worker
+    // Acoustic waveform cache + async worker (bounded to MAX_WAVEFORM_CACHE)
     waveforms: HashMap<u64, Vec<f32>>,
-    waveform_tx: crossbeam_channel::Sender<(u64, Vec<f32>)>,
-    waveform_rx: crossbeam_channel::Receiver<(u64, Vec<f32>)>,
+    waveform_order: VecDeque<u64>,
+    waveform_tx: crossbeam_channel::Sender<(u64, Option<Vec<f32>>)>,
+    waveform_rx: crossbeam_channel::Receiver<(u64, Option<Vec<f32>>)>,
     waveform_inflight: Option<u64>,
+    db_health_cache: Option<(Vec<crate::library::DuplicateGroup>, Vec<u64>)>,
+    db_health_rx: Option<crossbeam_channel::Receiver<(Vec<crate::library::DuplicateGroup>, Vec<u64>)>>,
+    prefs_dirty: bool,
+    prefs_last_saved: Instant,
 
-    // On-demand Audio Quality & Hi-Res Authenticity Analyzer cache + worker
+    // On-demand Audio Quality & Hi-Res Authenticity Analyzer cache + worker (bounded to MAX_ANALYSIS_CACHE)
     analysis_cache: HashMap<u64, AudioAnalysis>,
+    analysis_order: VecDeque<u64>,
     analysis_errors: HashMap<u64, String>,
     analysis_inflight: HashSet<u64>,
     analyzer_req_tx: crossbeam_channel::Sender<(u64, PathBuf, Option<f64>, Option<f64>)>,
     analyzer_res_rx: crossbeam_channel::Receiver<(u64, Result<AudioAnalysis, String>)>,
 
-    // Async album-keyed cover thumbnail cache (128x128 thumbnails, never blocks UI thread!)
+    // Async album-keyed cover thumbnail cache (bounded LRU of MAX_ARTWORK_CACHE GPU textures, never blocks UI thread!)
     brand_icon: Option<TextureHandle>,
-    artwork_by_path: HashMap<PathBuf, Option<TextureHandle>>,
+    artwork_by_path: HashMap<PathBuf, (Option<TextureHandle>, u64)>,
+    artwork_access_tick: u64,
     artwork_inflight: HashSet<PathBuf>,
     artwork_req_tx: crossbeam_channel::Sender<PathBuf>,
     artwork_res_rx: crossbeam_channel::Receiver<(PathBuf, Option<ColorImage>)>,
@@ -783,6 +944,8 @@ pub struct TxPlayerApp {
     scan_progress: usize,
     scan_total: usize,
     scan_found: usize,
+    scan_last_dirty_at: Option<Instant>,
+    scan_has_pending_dirty: bool,
 
     // Modals & popups
     show_settings: bool,
@@ -794,6 +957,8 @@ pub struct TxPlayerApp {
     show_debug_console: bool,
     debug_log_filter: String,
     debug_log_level: Option<crate::debug_log::LogLevel>,
+    debug_console_entries: Vec<crate::debug_log::LogEntry>,
+    debug_console_last_gen: Option<u64>,
     show_new_playlist_modal: bool,
     new_playlist_name: String,
     pending_playlist_tracks: Vec<u64>,
@@ -827,6 +992,7 @@ pub struct TxPlayerApp {
     album_assets_cache: HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>,
     artwork_gallery: Option<ArtworkGalleryModal>,
     rg_scan_rx: Option<crossbeam_channel::Receiver<RgScanEvent>>,
+    rg_scan_cancel: Option<Arc<AtomicBool>>,
     rg_scan_progress: Option<(usize, usize, String)>,
     file_size_cache: HashMap<PathBuf, Option<u64>>,
     tag_editor: TagEditorState,
@@ -948,6 +1114,7 @@ impl TxPlayerApp {
             store.active().folders.clone(),
             preferences.auto_watch_folders && !is_screenshot,
         );
+        watcher.attach_egui_context(context.egui_ctx.clone());
 
         let mut app = Self {
             audio,
@@ -1020,6 +1187,9 @@ impl TxPlayerApp {
             cached_most_played_count: 0,
             cached_top_rated_count: 0,
             cached_folder_counts: HashMap::new(),
+            cached_library_stats: None,
+            cached_palette_key: None,
+            cached_palette_entries: Vec::new(),
             selected_tracks: HashSet::new(),
             selected_queue_indices: HashSet::new(),
             selection_anchor: None,
@@ -1041,6 +1211,7 @@ impl TxPlayerApp {
             shuffle: preferences.shuffle,
             repeat: preferences.repeat,
             preferred_device: preferences.preferred_device,
+            cached_default_device: default_output_device_name(),
             available_devices: list_output_devices(),
             show_device_picker: false,
             device_btn_rect: None,
@@ -1053,16 +1224,23 @@ impl TxPlayerApp {
             bitrate: None,
             variable_bitrate: false,
             waveforms: HashMap::new(),
+            waveform_order: VecDeque::new(),
             waveform_tx,
             waveform_rx,
             waveform_inflight: None,
+            db_health_cache: None,
+            db_health_rx: None,
+            prefs_dirty: false,
+            prefs_last_saved: Instant::now(),
             analysis_cache: HashMap::new(),
+            analysis_order: VecDeque::new(),
             analysis_errors: HashMap::new(),
             analysis_inflight: HashSet::new(),
             analyzer_req_tx,
             analyzer_res_rx,
             brand_icon,
             artwork_by_path: HashMap::new(),
+            artwork_access_tick: 0,
             artwork_inflight: HashSet::new(),
             artwork_req_tx,
             artwork_res_rx,
@@ -1072,6 +1250,8 @@ impl TxPlayerApp {
             scan_progress: 0,
             scan_total: 0,
             scan_found: 0,
+            scan_last_dirty_at: None,
+            scan_has_pending_dirty: false,
             show_settings: false,
             settings_tab: SettingsTab::Appearance,
             show_folders: false,
@@ -1081,6 +1261,8 @@ impl TxPlayerApp {
             show_debug_console: false,
             debug_log_filter: String::new(),
             debug_log_level: None,
+            debug_console_entries: Vec::new(),
+            debug_console_last_gen: None,
             show_new_playlist_modal: false,
             new_playlist_name: String::new(),
             pending_playlist_tracks: Vec::new(),
@@ -1114,6 +1296,7 @@ impl TxPlayerApp {
             album_assets_cache: HashMap::new(),
             artwork_gallery: None,
             rg_scan_rx: None,
+            rg_scan_cancel: None,
             rg_scan_progress: None,
             file_size_cache: HashMap::new(),
             tag_editor: TagEditorState::new(),
@@ -1553,14 +1736,107 @@ impl TxPlayerApp {
         self.cached_stats_lib_id = active_id;
     }
 
+    fn insert_artwork_cache(&mut self, path: PathBuf, tex: Option<TextureHandle>) {
+        self.artwork_access_tick = self.artwork_access_tick.wrapping_add(1);
+        let tick = self.artwork_access_tick;
+        if self.artwork_by_path.len() >= MAX_ARTWORK_CACHE
+            && !self.artwork_by_path.contains_key(&path)
+        {
+            let keep_path = self.current_track().and_then(|t| t.cover_path.clone());
+            while self.artwork_by_path.len() >= MAX_ARTWORK_CACHE {
+                let victim = self
+                    .artwork_by_path
+                    .iter()
+                    .filter(|(k, _)| keep_path.as_ref() != Some(*k))
+                    .min_by_key(|(_, (_, last_used))| *last_used)
+                    .map(|(k, _)| k.clone());
+                let Some(victim) = victim else {
+                    break;
+                };
+                self.artwork_by_path.remove(&victim);
+            }
+        }
+        self.artwork_by_path.insert(path, (tex, tick));
+    }
+
+    fn insert_waveform_cache(&mut self, id: u64, wf: Vec<f32>) {
+        if !self.waveforms.contains_key(&id) {
+            self.waveform_order.push_back(id);
+        }
+        self.waveforms.insert(id, wf);
+        let cur_id = self.current_id();
+        while self.waveforms.len() > MAX_WAVEFORM_CACHE {
+            let Some(oldest) = self.waveform_order.pop_front() else {
+                break;
+            };
+            if Some(oldest) == cur_id || oldest == id {
+                if self.waveforms.contains_key(&oldest) {
+                    self.waveform_order.push_back(oldest);
+                }
+                if self.waveforms.len() <= 2 {
+                    break;
+                }
+                continue;
+            }
+            self.waveforms.remove(&oldest);
+        }
+    }
+
+    fn insert_analysis_cache(&mut self, tid: u64, analysis: AudioAnalysis) {
+        if !self.analysis_cache.contains_key(&tid) {
+            self.analysis_order.push_back(tid);
+        }
+        self.analysis_cache.insert(tid, analysis);
+        let cur_id = self.current_id();
+        let inspect_id = self.inspect_track_id;
+        while self.analysis_cache.len() > MAX_ANALYSIS_CACHE {
+            let Some(oldest) = self.analysis_order.pop_front() else {
+                break;
+            };
+            if Some(oldest) == cur_id || Some(oldest) == inspect_id || oldest == tid {
+                if self.analysis_cache.contains_key(&oldest) {
+                    self.analysis_order.push_back(oldest);
+                }
+                if self.analysis_cache.len() <= 3 {
+                    break;
+                }
+                continue;
+            }
+            self.analysis_cache.remove(&oldest);
+        }
+    }
+
     fn ensure_visible_cache(&mut self) {
+        let queue_rev = if self.view == View::Queue {
+            self.queue_rev
+        } else {
+            0
+        };
+        if let Some(ref existing) = self.visible_cache_key
+            && existing.matches(
+                self.library_rev,
+                queue_rev,
+                self.store.active_id,
+                self.view,
+                self.folder_filter.as_ref(),
+                self.album_filter.as_ref(),
+                self.artist_filter.as_ref(),
+                self.composer_filter.as_ref(),
+                self.work_filter.as_ref(),
+                self.genre_filter.as_ref(),
+                self.label_filter.as_ref(),
+                self.year_filter.as_ref(),
+                self.quality_filter,
+                self.sort,
+                self.sort_ascending,
+                &self.search,
+            )
+        {
+            return;
+        }
         let key = VisibleCacheKey {
             library_rev: self.library_rev,
-            queue_rev: if self.view == View::Queue {
-                self.queue_rev
-            } else {
-                0
-            },
+            queue_rev,
             active_lib_id: self.store.active_id,
             view: self.view,
             folder_filter: self.folder_filter.clone(),
@@ -1576,9 +1852,6 @@ impl TxPlayerApp {
             sort_ascending: self.sort_ascending,
             search: self.search.clone(),
         };
-        if self.visible_cache_key.as_ref() == Some(&key) {
-            return;
-        }
         let tracks = self.compute_visible_tracks();
         self.cached_total_duration = tracks.iter().filter_map(|t| t.duration).sum();
 
@@ -2800,9 +3073,8 @@ impl TxPlayerApp {
         let path = track.path.clone();
         let tx = self.waveform_tx.clone();
         thread::spawn(move || {
-            if let Some(wf) = compute_waveform(&path, WAVEFORM_BINS) {
-                let _ = tx.send((id, wf));
-            }
+            let wf = compute_waveform(&path, WAVEFORM_BINS);
+            let _ = tx.send((id, wf));
         });
     }
 
@@ -3289,7 +3561,7 @@ impl TxPlayerApp {
         };
         let events = self.dialog_sender.clone();
         thread::spawn(move || {
-            let mut d = rfd::FileDialog::new()
+            let mut d = rfd::AsyncFileDialog::new()
                 .set_title(dialog_title)
                 .set_file_name(&file_name);
             d = if html {
@@ -3297,7 +3569,7 @@ impl TxPlayerApp {
             } else {
                 d.add_filter("Markdown Document", &["md"])
             };
-            let path = d.save_file();
+            let path = pollster::block_on(d.save_file()).map(|h| h.path().to_path_buf());
             let ev = if html {
                 DialogEvent::ExportCatalogHtml {
                     path,
@@ -3375,7 +3647,7 @@ impl TxPlayerApp {
                     egui::TextureOptions::LINEAR,
                 )
             });
-            self.artwork_by_path.insert(path, tex);
+            self.insert_artwork_cache(path, tex);
             uploaded += 1;
         }
 
@@ -3450,10 +3722,19 @@ impl TxPlayerApp {
             }
         }
 
-        // Background Live Folder Watcher auto-sync
+        // Background Live Folder Watcher auto-sync (offline/unplugged drives NEVER prune library tracks!)
         while let Some(delta) = self.watcher.try_event() {
-            if delta.removed_count > 0 {
-                let removed = self.store.active_mut().prune_missing();
+            if !delta.offline_roots.is_empty() {
+                self.set_status(format!(
+                    "Watched folder offline ({} root(s)) — library & playlists preserved",
+                    delta.offline_roots.len()
+                ));
+            }
+            if !delta.removed_paths.is_empty() {
+                let removed = self
+                    .store
+                    .active_mut()
+                    .remove_tracks_by_paths(&delta.removed_paths);
                 if !removed.is_empty() {
                     self.purge_ids_from_queue(&removed);
                     self.mark_library_dirty();
@@ -3495,7 +3776,7 @@ impl TxPlayerApp {
                         });
                         analysis_db_dirty = true;
                     }
-                    self.analysis_cache.insert(tid, a);
+                    self.insert_analysis_cache(tid, a);
                 }
                 Err(err) => {
                     self.analysis_errors.insert(tid, err);
@@ -3569,6 +3850,7 @@ impl TxPlayerApp {
         }
         if rg_finished {
             self.rg_scan_rx = None;
+            self.rg_scan_cancel = None;
             self.rg_scan_progress = None;
         }
 
@@ -3726,6 +4008,7 @@ impl TxPlayerApp {
                 AudioEvent::DeviceRouted(name) => {
                     crate::debug_log::audio(format!("Output device routed -> {name}"));
                     self.available_devices = list_output_devices();
+                    self.cached_default_device = default_output_device_name();
                     if !self.apply_device_profile_if_saved(&name) {
                         self.set_status(format!("Audio output switched to {name}"));
                     }
@@ -3798,12 +4081,32 @@ impl TxPlayerApp {
             }
         }
 
-        // Waveform results
-        while let Ok((id, wf)) = self.waveform_rx.try_recv() {
+        // Waveform results (Option<Vec<f32>> ensures failed/stream tracks clear `waveform_inflight`)
+        while let Ok((id, maybe_wf)) = self.waveform_rx.try_recv() {
             if self.waveform_inflight == Some(id) {
                 self.waveform_inflight = None;
             }
-            self.waveforms.insert(id, wf);
+            if let Some(wf) = maybe_wf {
+                self.insert_waveform_cache(id, wf);
+            }
+        }
+
+        // Async DB Health audit results
+        if let Some(rx) = &self.db_health_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.db_health_cache = Some(res);
+            self.db_health_rx = None;
+        }
+
+        // Periodic debounced Preferences persistence so crashes never lose session settings
+        if self.prefs_dirty
+            && !self.ephemeral_session
+            && self.prefs_last_saved.elapsed() >= Duration::from_secs(2)
+        {
+            self.prefs_dirty = false;
+            self.prefs_last_saved = Instant::now();
+            self.snapshot_preferences().save();
         }
 
         // File picker dialogs
@@ -4219,14 +4522,14 @@ impl TxPlayerApp {
         // Library scan events
         let mut finished = false;
         let mut message = None;
-        let mut scan_dirty = false;
+        let mut force_dirty = false;
         if let Some(events) = &self.scan_events {
             while let Ok(event) = events.try_recv() {
                 match event {
                     ScanEvent::Track(track) => {
                         self.scan_found += 1;
                         self.store.active_mut().upsert(*track);
-                        scan_dirty = true;
+                        self.scan_has_pending_dirty = true;
                     }
                     ScanEvent::Progress { scanned, total } => {
                         self.scan_progress = scanned;
@@ -4238,7 +4541,9 @@ impl TxPlayerApp {
                         if self.sort != SortMode::Custom {
                             self.store.active_mut().sort_default();
                         }
-                        scan_dirty = true;
+                        self.scan_has_pending_dirty = false;
+                        self.scan_last_dirty_at = None;
+                        force_dirty = true;
                         self.store.save();
                         message = Some(if found == 0 && failed == 0 {
                             "No supported audio files found".into()
@@ -4254,7 +4559,15 @@ impl TxPlayerApp {
                 }
             }
         }
-        if scan_dirty {
+        if force_dirty {
+            self.mark_library_dirty();
+        } else if self.scan_has_pending_dirty
+            && self
+                .scan_last_dirty_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            self.scan_has_pending_dirty = false;
+            self.scan_last_dirty_at = Some(Instant::now());
             self.mark_library_dirty();
         }
         if let Some(msg) = message {
@@ -4281,10 +4594,14 @@ impl TxPlayerApp {
                     }
                 }
                 TagWorkerEvent::LookupReady {
+                    lookup_gen,
                     candidates,
                     note,
                     updated_hashes,
                 } => {
+                    if lookup_gen != self.tag_editor.lookup_gen {
+                        continue;
+                    }
                     self.tag_editor.searching = false;
                     if let Some(h) = updated_hashes {
                         self.tag_editor.hashes = Some(h);
@@ -4449,8 +4766,13 @@ impl TxPlayerApp {
                 RemoteCommand::SetVolume(v) => self.set_volume(v),
                 RemoteCommand::ToggleDspAb => self.toggle_dsp_ab(),
                 RemoteCommand::PlayTrackId(id) => {
-                    let all = self.store.active().tracks.clone();
-                    self.play_from_list(id, &all);
+                    let lib = self.store.active();
+                    if lib.get_by_id(id).is_some() {
+                        self.current_queue = lib.tracks.iter().map(|t| t.id).collect();
+                        self.current_index = self.current_queue.iter().position(|&item| item == id);
+                        self.mark_queue_dirty();
+                        self.start_current();
+                    }
                 }
                 RemoteCommand::SelectDevice(dev) => {
                     self.preferred_device = dev.clone();
@@ -6985,6 +7307,9 @@ impl TxPlayerApp {
                         for (alb, art, rep, count, hires) in row {
                             let (card_rect, resp) =
                                 ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                            if !ui.is_rect_visible(card_rect) {
+                                continue;
+                            }
                             let hovered = resp.hovered();
                             ui.painter().rect_filled(
                                 card_rect,
@@ -9031,7 +9356,9 @@ impl TxPlayerApp {
                 pdfs,
                 selected_idx: 0,
                 loaded_path: None,
+                loading_path: None,
                 texture: None,
+                tex_rx: None,
             });
         } else if act_back {
             self.album_filter = None;
@@ -9050,6 +9377,13 @@ impl TxPlayerApp {
         if jobs.is_empty() {
             return;
         }
+        // Cancel any previous in-flight ReplayGain scan so overlapping scans cannot race.
+        if let Some(prev_cancel) = self.rg_scan_cancel.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.rg_scan_cancel = Some(Arc::clone(&cancel));
+
         let total = jobs.len();
         let (tx, rx) = crossbeam_channel::unbounded::<RgScanEvent>();
         self.rg_scan_rx = Some(rx);
@@ -9073,13 +9407,19 @@ impl TxPlayerApp {
                 thread::scope(|s| {
                     for _ in 0..workers {
                         s.spawn(|| loop {
-                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
                             if i >= jobs.len() {
                                 break;
                             }
                             let (id, ref path, cue_start, cue_end) = jobs[i];
                             match analyze_file(path, cue_start, cue_end) {
                                 Ok(a) => {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
                                     // EBU R128 ReplayGain reference target = -18.0 LUFS
                                     let track_gain_db = (-18.0 - a.integrated_lufs).clamp(-24.0, 24.0);
                                     let track_peak =
@@ -9094,18 +9434,22 @@ impl TxPlayerApp {
                                     }
                                 }
                                 Err(_) => {
-                                    err_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    err_cnt.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            let d = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
                             let _ = tx.send(RgScanEvent::Progress(d, total));
                         });
                     }
                 });
 
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+
                 let ok_list = results.into_inner().unwrap_or_default();
                 let ok_count = ok_list.len();
-                let err_count = err_cnt.load(std::sync::atomic::Ordering::Relaxed);
+                let err_count = err_cnt.load(Ordering::Relaxed);
                 let (album_gain_db, album_peak) = if is_album && !ok_list.is_empty() {
                     let mean_pow: f64 = ok_list
                         .iter()
@@ -10254,7 +10598,8 @@ impl TxPlayerApp {
     fn show_modals(&mut self, context: &egui::Context) {
         let p = self.palette;
 
-        // 1) Settings Window
+        // 1) Settings Window (skip status locks & layout entirely when closed)
+        if self.show_settings {
         let txlink_status = self.txlink_receiver.status();
         let scrobble_status = self.scrobbler.status();
         let settings_actions = modals::show_settings_window(
@@ -10275,6 +10620,7 @@ impl TxPlayerApp {
             &mut self.visualizer.sensitivity,
             self.visualizer.last_compute_ms,
             &self.preferred_device,
+            &mut self.cached_default_device,
             &mut self.available_devices,
             &mut self.linear_volume,
             &mut self.acoustid_api_key,
@@ -10287,6 +10633,7 @@ impl TxPlayerApp {
             &mut self.manual_lan_name,
             &mut self.manual_lan_addr,
         );
+        self.prefs_dirty = true;
         if let Some(tid) = settings_actions.theme_changed {
             self.set_theme(context, tid);
         }
@@ -10463,6 +10810,7 @@ impl TxPlayerApp {
                 format!("Pruned {} missing track(s)", removed.len())
             });
         }
+        }
 
         // 2) Tag Editor & Online Matcher Window
         if let Some(tag_action) = modals::show_tag_editor_window(
@@ -10607,28 +10955,59 @@ impl TxPlayerApp {
             }
         }
 
-        // 3c) High-Res Album Artwork & Booklet Scans Gallery Modal
+        // 3c) High-Res Album Artwork & Booklet Scans Gallery Modal (background decode, zero UI stall)
         if let Some(mut gallery) = self.artwork_gallery.take() {
+            if let Some(ref rx) = gallery.tex_rx {
+                match rx.try_recv() {
+                    Ok((done_path, maybe_ci)) => {
+                        gallery.tex_rx = None;
+                        gallery.loading_path = None;
+                        if gallery.images.get(gallery.selected_idx) == Some(&done_path) {
+                            gallery.loaded_path = Some(done_path.clone());
+                            gallery.texture = maybe_ci.map(|ci| {
+                                context.load_texture(
+                                    format!("gallery_{}", done_path.display()),
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
+                        }
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        gallery.tex_rx = None;
+                        gallery.loading_path = None;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {}
+                }
+            }
+
             if let Some(cur_path) = gallery.images.get(gallery.selected_idx).cloned()
                 && gallery.loaded_path.as_ref() != Some(&cur_path)
+                && gallery.loading_path.as_ref() != Some(&cur_path)
             {
-                gallery.loaded_path = Some(cur_path.clone());
-                gallery.texture = std::fs::read(&cur_path).ok().and_then(|bytes| {
-                    let img = image::load_from_memory(&bytes).ok()?;
-                    let resized = if img.width() > 1400 || img.height() > 1400 {
-                        img.thumbnail(1400, 1400)
-                    } else {
-                        img
-                    };
-                    let rgba = resized.into_rgba8();
-                    let dims = [rgba.width() as usize, rgba.height() as usize];
-                    let ci = ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
-                    Some(context.load_texture(
-                        format!("gallery_{}", cur_path.display()),
-                        ci,
-                        egui::TextureOptions::LINEAR,
-                    ))
-                });
+                gallery.loading_path = Some(cur_path.clone());
+                gallery.texture = None;
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                gallery.tex_rx = Some(rx);
+                let wake = context.clone();
+                thread::Builder::new()
+                    .name("txplayer-gallery-decode".into())
+                    .spawn(move || {
+                        let ci = std::fs::read(&cur_path).ok().and_then(|bytes| {
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            let resized = if img.width() > 1400 || img.height() > 1400 {
+                                img.thumbnail(1400, 1400)
+                            } else {
+                                img
+                            };
+                            let rgba = resized.into_rgba8();
+                            let dims = [rgba.width() as usize, rgba.height() as usize];
+                            Some(ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw()))
+                        });
+                        let _ = tx.send((cur_path, ci));
+                        wake.request_repaint();
+                    })
+                    .ok();
             }
             let keep = modals::show_artwork_gallery_window(
                 context,
@@ -10707,18 +11086,26 @@ impl TxPlayerApp {
             }
         }
 
-        // 3f) Library Database & Insights Dashboard Modal
+        // 3f) Library Database & Insights Dashboard Modal (cached stats per library_rev, zero per-frame clones)
         if self.show_library_insights {
+            let active_id = self.store.active_id;
+            let rev = self.library_rev;
+            if !matches!(
+                self.cached_library_stats,
+                Some((lib_id, stats_rev, _)) if lib_id == active_id && stats_rev == rev
+            ) {
+                self.cached_library_stats = None;
+            }
             let lib = self.store.active();
-            let stats = lib.compute_stats();
-            let history = lib.play_history.clone();
-            let lib_name = lib.name.clone();
             let schema_ver = self.store.schema_version;
+            let (_, _, stats_ref) = self
+                .cached_library_stats
+                .get_or_insert_with(|| (active_id, rev, lib.compute_stats()));
             let (keep, act) = modals::show_library_insights_modal(
                 context,
-                &lib_name,
-                &stats,
-                &history,
+                &lib.name,
+                stats_ref,
+                &lib.play_history,
                 schema_ver,
                 &p,
             );
@@ -10731,13 +11118,18 @@ impl TxPlayerApp {
                         if !self.dialog_open {
                             self.dialog_open = true;
                             let tx = self.dialog_sender.clone();
+                            let wake = context.clone();
                             thread::spawn(move || {
-                                let path = rfd::FileDialog::new()
-                                    .set_title("Export Library Catalog (CSV)")
-                                    .set_file_name("txplayer-library.csv")
-                                    .add_filter("CSV Spreadsheet", &["csv"])
-                                    .save_file();
+                                let path = pollster::block_on(
+                                    rfd::AsyncFileDialog::new()
+                                        .set_title("Export Library Catalog (CSV)")
+                                        .set_file_name("txplayer-library.csv")
+                                        .add_filter("CSV Spreadsheet", &["csv"])
+                                        .save_file(),
+                                )
+                                .map(|h| h.path().to_path_buf());
                                 let _ = tx.send(DialogEvent::ExportCsv(path));
+                                wake.request_repaint();
                             });
                         }
                     }
@@ -10753,13 +11145,18 @@ impl TxPlayerApp {
                         if !self.dialog_open {
                             self.dialog_open = true;
                             let tx = self.dialog_sender.clone();
+                            let wake = context.clone();
                             thread::spawn(move || {
-                                let path = rfd::FileDialog::new()
-                                    .set_title("Backup Library Database (JSON)")
-                                    .set_file_name("txplayer-database-backup.json")
-                                    .add_filter("JSON Database Backup", &["json"])
-                                    .save_file();
+                                let path = pollster::block_on(
+                                    rfd::AsyncFileDialog::new()
+                                        .set_title("Backup Library Database (JSON)")
+                                        .set_file_name("txplayer-database-backup.json")
+                                        .add_filter("JSON Database Backup", &["json"])
+                                        .save_file(),
+                                )
+                                .map(|h| h.path().to_path_buf());
                                 let _ = tx.send(DialogEvent::BackupDatabaseJson(path));
+                                wake.request_repaint();
                             });
                         }
                     }
@@ -10767,29 +11164,40 @@ impl TxPlayerApp {
                         if !self.dialog_open {
                             self.dialog_open = true;
                             let tx = self.dialog_sender.clone();
+                            let wake = context.clone();
                             thread::spawn(move || {
-                                let path = rfd::FileDialog::new()
-                                    .set_title("Restore Library Database Backup (JSON)")
-                                    .add_filter("JSON Database Backup", &["json"])
-                                    .pick_file();
+                                let path = pollster::block_on(
+                                    rfd::AsyncFileDialog::new()
+                                        .set_title("Restore Library Database Backup (JSON)")
+                                        .add_filter("JSON Database Backup", &["json"])
+                                        .pick_file(),
+                                )
+                                .map(|h| h.path().to_path_buf());
                                 let _ = tx.send(DialogEvent::RestoreDatabaseJson(path));
+                                wake.request_repaint();
                             });
                         }
                     }
                     LibraryInsightsAction::OpenDbHealth => {
                         self.show_library_insights = false;
                         self.show_db_health = true;
+                        self.db_health_cache = None;
                     }
                     LibraryInsightsAction::InspectSacdIso => {
                         if !self.dialog_open {
                             self.dialog_open = true;
                             let tx = self.dialog_sender.clone();
+                            let wake = context.clone();
                             thread::spawn(move || {
-                                let path = rfd::FileDialog::new()
-                                    .set_title("Inspect SACD Disc Image (.iso)")
-                                    .add_filter("SACD ISO Image", &["iso"])
-                                    .pick_file();
+                                let path = pollster::block_on(
+                                    rfd::AsyncFileDialog::new()
+                                        .set_title("Inspect SACD Disc Image (.iso)")
+                                        .add_filter("SACD ISO Image", &["iso"])
+                                        .pick_file(),
+                                )
+                                .map(|h| h.path().to_path_buf());
                                 let _ = tx.send(DialogEvent::InspectSacdIso(path));
+                                wake.request_repaint();
                             });
                         }
                     }
@@ -10816,24 +11224,44 @@ impl TxPlayerApp {
         }
 
         // 3g) Library Database Health — Duplicate Quality Audit & Missing-Files Cleaner
+        // Run filesystem `stat()` checks & duplicate grouping asynchronously off the 60 Hz UI thread!
         if self.show_db_health {
-            let duplicates = self.store.active().find_duplicate_groups();
-            let missing_ids = self.store.active().find_missing_track_ids();
+            if self.db_health_cache.is_none() && self.db_health_rx.is_none() {
+                let lib_snap = self.store.active().clone();
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                self.db_health_rx = Some(rx);
+                let wake = context.clone();
+                thread::spawn(move || {
+                    let duplicates = lib_snap.find_duplicate_groups();
+                    let missing_ids = lib_snap.find_missing_track_ids();
+                    let _ = tx.send((duplicates, missing_ids));
+                    wake.request_repaint();
+                });
+            }
+            let empty_dups: Vec<crate::library::DuplicateGroup> = Vec::new();
+            let empty_missing: Vec<u64> = Vec::new();
+            let (duplicates, missing_ids) = match &self.db_health_cache {
+                Some((d, m)) => (d.as_slice(), m.as_slice()),
+                None => (empty_dups.as_slice(), empty_missing.as_slice()),
+            };
             let (keep, act) = modals::show_db_health_modal(
                 context,
-                &duplicates,
-                &missing_ids,
+                duplicates,
+                missing_ids,
                 |id| self.track(id).cloned(),
                 &p,
             );
             if !keep {
                 self.show_db_health = false;
+                self.db_health_cache = None;
+                self.db_health_rx = None;
             }
             if let Some(action) = act {
                 match action {
                     DbHealthAction::RemoveTrackIds(ids) => {
                         let n = ids.len();
                         self.remove_tracks_from_library(&ids);
+                        self.db_health_cache = None;
                         self.set_status(format!(
                             "Removed {n} duplicate track(s) while preserving highest-resolution masters"
                         ));
@@ -10844,6 +11272,7 @@ impl TxPlayerApp {
                         self.purge_ids_from_queue(&removed);
                         self.mark_library_dirty();
                         self.store.save();
+                        self.db_health_cache = None;
                         self.set_status(format!("Pruned {n} missing file(s) from database"));
                     }
                 }
@@ -10975,32 +11404,41 @@ impl TxPlayerApp {
                         let tx = self.dialog_sender.clone();
                         let wake = context.clone();
                         thread::spawn(move || {
-                            let picked = rfd::FileDialog::new()
-                                .add_filter("Radio Playlists", &["m3u", "m3u8", "pls"])
-                                .pick_file();
+                            let picked = pollster::block_on(
+                                rfd::AsyncFileDialog::new()
+                                    .add_filter("Radio Playlists", &["m3u", "m3u8", "pls"])
+                                    .pick_file(),
+                            )
+                            .map(|h| h.path().to_path_buf());
                             let _ = tx.send(DialogEvent::ImportRadioPlaylist(picked));
                             wake.request_repaint();
                         });
                     }
                 }
                 modals::NetworkSourcesAction::SubsonicPing => {
+                    self.prefs_dirty = true;
                     let cfg = self.plugins.subsonic.clone();
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     self.subsonic_rx = Some(rx);
                     self.network_sources.subsonic_busy = true;
+                    let wake = context.clone();
                     thread::spawn(move || {
                         let res = subsonic_ping(&cfg).map_err(|e| e.to_string());
                         let _ = tx.send(SubsonicBgEvent::Ping(res));
+                        wake.request_repaint();
                     });
                 }
                 modals::NetworkSourcesAction::SubsonicLoadRecent => {
+                    self.prefs_dirty = true;
                     let cfg = self.plugins.subsonic.clone();
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     self.subsonic_rx = Some(rx);
                     self.network_sources.subsonic_busy = true;
+                    let wake = context.clone();
                     thread::spawn(move || {
                         let res = subsonic_recent_albums(&cfg).map_err(|e| e.to_string());
                         let _ = tx.send(SubsonicBgEvent::RecentAlbums(res));
+                        wake.request_repaint();
                     });
                 }
                 modals::NetworkSourcesAction::SubsonicOpenAlbum(alb_id) => {
@@ -11008,9 +11446,11 @@ impl TxPlayerApp {
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     self.subsonic_rx = Some(rx);
                     self.network_sources.subsonic_busy = true;
+                    let wake = context.clone();
                     thread::spawn(move || {
                         let res = subsonic_album_tracks(&cfg, &alb_id).map_err(|e| e.to_string());
                         let _ = tx.send(SubsonicBgEvent::Tracks(res));
+                        wake.request_repaint();
                     });
                 }
                 modals::NetworkSourcesAction::SubsonicSearch(q) => {
@@ -11018,9 +11458,11 @@ impl TxPlayerApp {
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     self.subsonic_rx = Some(rx);
                     self.network_sources.subsonic_busy = true;
+                    let wake = context.clone();
                     thread::spawn(move || {
                         let res = subsonic_search(&cfg, &q).map_err(|e| e.to_string());
                         let _ = tx.send(SubsonicBgEvent::Tracks(res));
+                        wake.request_repaint();
                     });
                 }
             }
@@ -11036,29 +11478,35 @@ impl TxPlayerApp {
                         let tx = self.dialog_sender.clone();
                         let wake = context.clone();
                         thread::spawn(move || {
-                            let picked = rfd::FileDialog::new().pick_folder();
+                            let picked = pollster::block_on(
+                                rfd::AsyncFileDialog::new().pick_folder(),
+                            )
+                            .map(|h| h.path().to_path_buf());
                             let _ = tx.send(DialogEvent::PickConvertDir(picked));
                             wake.request_repaint();
                         });
                     }
                 }
                 modals::ConverterAction::StartConvert => {
-                    let items = self.converter.items.clone();
-                    let cfg = ConvertConfig {
-                        format: self.converter.format,
-                        output_dir: PathBuf::from(self.converter.output_dir.trim()),
-                        filename_template: self.converter.filename_template.clone(),
-                        embed_cover: self.converter.embed_cover,
-                    };
-                    self.converter.running = true;
-                    self.converter.summary = None;
-                    self.converter.progress = Some((0, items.len(), "Starting…".into()));
-                    self.convert_rx = Some(spawn_batch_convert(items, cfg));
+                    if !self.converter.running {
+                        let items = self.converter.items.clone();
+                        let cfg = ConvertConfig {
+                            format: self.converter.format,
+                            output_dir: PathBuf::from(self.converter.output_dir.trim()),
+                            filename_template: self.converter.filename_template.clone(),
+                            embed_cover: self.converter.embed_cover,
+                        };
+                        self.converter.running = true;
+                        self.converter.summary = None;
+                        self.converter.progress = Some((0, items.len(), "Starting…".into()));
+                        self.convert_rx = Some(spawn_batch_convert(items, cfg));
+                    }
                 }
             }
         }
 
-        // 4) Manage Music Directories Window
+        // 4) Manage Music Directories Window (skip O(folders * tracks) work when closed!)
+        if self.show_folders {
         let folders_with_counts: Vec<(PathBuf, usize)> = self
             .store
             .active()
@@ -11087,6 +11535,7 @@ impl TxPlayerApp {
                     });
                 }
             }
+        }
         }
 
         // 5) Manage Libraries Window
@@ -11428,6 +11877,7 @@ impl TxPlayerApp {
             self.device_btn_rect,
             TRANSPORT_HEIGHT,
             &self.preferred_device,
+            &mut self.cached_default_device,
             &mut self.available_devices,
             &p,
         ) {
@@ -11557,14 +12007,20 @@ impl TxPlayerApp {
             self.show_lyrics = open;
         }
 
-        // 9) Cmd+K Quick Command Palette
+        // 9) Cmd+K Quick Command Palette (cached by query + library_rev, zero steady-frame rebuilds)
         if self.command_palette.open {
-            let entries = self.build_palette_entries();
-            if let Some(cmd) =
-                modals::show_command_palette(context, &mut self.command_palette, &entries, &p)
-            {
+            self.ensure_palette_cache();
+            if let Some(cmd) = modals::show_command_palette(
+                context,
+                &mut self.command_palette,
+                &self.cached_palette_entries,
+                &p,
+            ) {
                 self.execute_palette_command(context, cmd);
             }
+        } else if !self.cached_palette_entries.is_empty() {
+            self.cached_palette_entries.clear();
+            self.cached_palette_key = None;
         }
 
         // 10) F12 Admin / Debug Diagnostics Console
@@ -11573,7 +12029,11 @@ impl TxPlayerApp {
             let mut copy_dump = false;
             let mut clear_logs = false;
             let mut open_data_dir = false;
-            let entries = crate::debug_log::snapshot();
+            let log_gen = crate::debug_log::generation();
+            if self.debug_console_last_gen != Some(log_gen) {
+                self.debug_console_entries = crate::debug_log::snapshot();
+                self.debug_console_last_gen = Some(log_gen);
+            }
 
             let stream_summary = if let Some(ref s) = self.stream_info {
                 format!(
@@ -11618,6 +12078,10 @@ impl TxPlayerApp {
                 self.plugins.dsp.enabled,
                 self.plugins.dsp.dsd_dop
             );
+
+            let entries = &self.debug_console_entries;
+            let debug_log_level = &mut self.debug_log_level;
+            let debug_log_filter = &mut self.debug_log_filter;
 
             modals::themed_modal_window(
                 context,
@@ -11668,7 +12132,7 @@ impl TxPlayerApp {
                             (Some(crate::debug_log::LogLevel::Warn), "Warn"),
                             (Some(crate::debug_log::LogLevel::Error), "Err"),
                         ] {
-                            let active = self.debug_log_level == lvl;
+                            let active = *debug_log_level == lvl;
                             if pill_button(
                                 ui,
                                 label,
@@ -11682,13 +12146,13 @@ impl TxPlayerApp {
                             )
                             .clicked()
                             {
-                                self.debug_log_level = lvl;
+                                *debug_log_level = lvl;
                             }
                         }
                         ui.add_space(6.0);
                         ui.add_sized(
                             [165.0, 22.0],
-                            egui::TextEdit::singleline(&mut self.debug_log_filter)
+                            egui::TextEdit::singleline(debug_log_filter)
                                 .hint_text("Filter logs…"),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -11723,14 +12187,14 @@ impl TxPlayerApp {
                     });
                     ui.add_space(6.0);
 
-                    let needle = self.debug_log_filter.trim().to_lowercase();
+                    let needle = debug_log_filter.trim().to_lowercase();
                     let filtered: Vec<&crate::debug_log::LogEntry> = entries
                         .iter()
-                        .filter(|e| self.debug_log_level.is_none_or(|lvl| e.level == lvl))
+                        .filter(|e| debug_log_level.is_none_or(|lvl| e.level == lvl))
                         .filter(|e| {
                             needle.is_empty()
-                                || e.message.to_lowercase().contains(&needle)
-                                || e.level.tag().to_lowercase().contains(&needle)
+                                || contains_icase(&e.message, &needle)
+                                || contains_icase(e.level.tag(), &needle)
                         })
                         .collect();
 
@@ -11794,6 +12258,8 @@ impl TxPlayerApp {
             if clear_logs {
                 crate::debug_log::clear();
                 crate::debug_log::info("Debug console log cleared");
+                self.debug_console_entries = crate::debug_log::snapshot();
+                self.debug_console_last_gen = Some(crate::debug_log::generation());
             }
             if open_data_dir {
                 let dir = data_directory();
@@ -11801,6 +12267,7 @@ impl TxPlayerApp {
                 reveal_in_file_manager(&dir);
             }
             if copy_dump {
+                let latest = crate::debug_log::snapshot();
                 let mut report = String::new();
                 report.push_str(&format!("{env_line}\n"));
                 report.push_str(&format!("Stream: {stream_summary}\n"));
@@ -11810,7 +12277,7 @@ impl TxPlayerApp {
                     report.push_str(&format!("  - {dev}\n"));
                 }
                 report.push_str("\n--- Event Log ---\n");
-                for e in &entries {
+                for e in &latest {
                     report.push_str(&format!(
                         "{} [{:5}] {}\n",
                         e.timestamp,
@@ -11821,10 +12288,54 @@ impl TxPlayerApp {
                 context.copy_text(report);
                 self.set_status("Copied full Admin / Debug diagnostics report to clipboard".into());
             }
+        } else if !self.debug_console_entries.is_empty() {
+            self.debug_console_entries.clear();
+            self.debug_console_last_gen = None;
         }
     }
 
-    fn build_palette_entries(&self) -> Vec<PaletteEntry> {
+    fn ensure_palette_cache(&mut self) {
+        let active_lib_id = self.store.active_id;
+        let has_current = self.current_id().is_some();
+        let has_loop = self.loop_a.is_some() || self.loop_b.is_some();
+        let lan_remote_running = self.lan_remote.is_running();
+        let txlink_running = self.txlink_receiver.status().running;
+        if let Some(ref existing) = self.cached_palette_key
+            && existing.matches(
+                self.library_rev,
+                active_lib_id,
+                &self.command_palette.query,
+                self.compact_mode,
+                self.stop_after_current,
+                self.current_queue.len(),
+                !self.undo_stack.is_empty(),
+                self.plugins.dsp.enabled,
+                has_current,
+                has_loop,
+                lan_remote_running,
+                txlink_running,
+            )
+        {
+            return;
+        }
+        self.cached_palette_entries = self.build_palette_entries(&self.command_palette.query);
+        self.cached_palette_key = Some(PaletteCacheKey {
+            library_rev: self.library_rev,
+            active_lib_id,
+            query: self.command_palette.query.clone(),
+            compact_mode: self.compact_mode,
+            stop_after_current: self.stop_after_current,
+            queue_len: self.current_queue.len(),
+            has_undo: !self.undo_stack.is_empty(),
+            dsp_enabled: self.plugins.dsp.enabled,
+            has_current,
+            has_loop,
+            lan_remote_running,
+            txlink_running,
+        });
+    }
+
+    fn build_palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
         let mut entries = Vec::with_capacity(64);
         entries.push(PaletteEntry {
             category: "ACTION",
@@ -12149,13 +12660,36 @@ impl TxPlayerApp {
                 action: PaletteCommand::SwitchLibrary(lib.id),
             });
         }
+        // Filter & cap track palette materialization so large libraries never allocate N*4 Strings.
+        let q = query.trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        let track_cap = if terms.is_empty() {
+            32
+        } else {
+            MAX_PALETTE_TRACK_MATCHES
+        };
+        let mut added_tracks = 0usize;
         for track in &self.store.active().tracks {
+            if !terms.is_empty()
+                && !terms.iter().all(|&t| {
+                    "track".contains(t)
+                        || contains_icase(&track.title, t)
+                        || contains_icase(&track.artist, t)
+                        || contains_icase(&track.album, t)
+                })
+            {
+                continue;
+            }
             entries.push(PaletteEntry {
                 category: "TRACK",
                 label: track.title.clone(),
                 subtitle: format!("{} · {}", track.artist, track.album),
                 action: PaletteCommand::PlayTrack(track.id),
             });
+            added_tracks += 1;
+            if added_tracks >= track_cap {
+                break;
+            }
         }
         entries
     }
@@ -14475,7 +15009,10 @@ impl TxPlayerApp {
     fn paint_cover_in_rect(&mut self, ui: &mut Ui, track: &Track, rect: Rect) {
         let rounding = (rect.width() * 0.14).clamp(4.0, 10.0);
         if let Some(cover_path) = &track.cover_path {
-            if let Some(entry) = self.artwork_by_path.get(cover_path) {
+            self.artwork_access_tick = self.artwork_access_tick.wrapping_add(1);
+            let tick = self.artwork_access_tick;
+            if let Some((entry, last_used)) = self.artwork_by_path.get_mut(cover_path) {
+                *last_used = tick;
                 if let Some(texture) = entry {
                     ui.painter().rect_filled(rect, rounding, self.palette.surface);
                     ui.painter().image(
@@ -14656,8 +15193,15 @@ impl eframe::App for TxPlayerApp {
             || self.tag_editor.saving
             || self.waveform_inflight.is_some()
             || !self.artwork_inflight.is_empty()
+            || self
+                .artwork_gallery
+                .as_ref()
+                .is_some_and(|g| g.loading_path.is_some())
             || !self.analysis_inflight.is_empty()
             || self.rg_scan_progress.is_some()
+            || self.converter.running
+            || self.network_sources.subsonic_busy
+            || self.db_health_rx.is_some()
         {
             context.request_repaint_after(Duration::from_millis(60));
         } else if self.sleep_timer != SleepTimerState::Off {
@@ -14669,15 +15213,29 @@ impl eframe::App for TxPlayerApp {
             self.screenshot_frames += 1;
             if self.screenshot_frames == 22 {
                 let rect = context.content_rect();
-                let ppp = context.pixels_per_point();
-                let w = (rect.width() * ppp).round().max(1.0) as i32;
-                let h = (rect.height() * ppp).round().max(1.0) as i32;
-                let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                     use eframe::glow::{self, HasContext as _};
+                    let [w_u32, h_u32] = info.screen_size_px;
+                    if w_u32 == 0 || h_u32 == 0 {
+                        return;
+                    }
+                    let (Ok(w), Ok(h)) = (i32::try_from(w_u32), i32::try_from(h_u32)) else {
+                        return;
+                    };
+                    let w_usize = w_u32 as usize;
+                    let h_usize = h_u32 as usize;
+                    let Some(row_bytes) = w_usize.checked_mul(4) else {
+                        return;
+                    };
+                    let Some(byte_len) = row_bytes.checked_mul(h_usize) else {
+                        return;
+                    };
                     let gl = painter.gl();
-                    let mut raw = vec![0u8; (w * h * 4) as usize];
+                    let mut raw = vec![0u8; byte_len];
                     unsafe {
                         gl.finish();
+                        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
                         gl.read_pixels(
                             0,
                             0,
@@ -14688,10 +15246,9 @@ impl eframe::App for TxPlayerApp {
                             glow::PixelPackData::Slice(Some(&mut raw)),
                         );
                     }
-                    let row_bytes = (w * 4) as usize;
-                    let mut flipped = vec![0u8; raw.len()];
-                    for y in 0..(h as usize) {
-                        let src = (h as usize - 1 - y) * row_bytes;
+                    let mut flipped = vec![0u8; byte_len];
+                    for y in 0..h_usize {
+                        let src = (h_usize - 1 - y) * row_bytes;
                         let dst = y * row_bytes;
                         flipped[dst..dst + row_bytes].copy_from_slice(&raw[src..src + row_bytes]);
                     }
@@ -14701,8 +15258,8 @@ impl eframe::App for TxPlayerApp {
                     let _ = image::save_buffer(
                         &out_path,
                         &flipped,
-                        w as u32,
-                        h as u32,
+                        w_u32,
+                        h_u32,
                         image::ColorType::Rgba8,
                     );
                 });
@@ -14724,7 +15281,7 @@ impl eframe::App for TxPlayerApp {
         }
 
         // Guarantee standard arrow mouse cursor inside the app while preserving
-        // borderless window-edge resize cursors on Windows & Linux.
+        // borderless window-edge resize cursors, text selection I-beam, and drag-grabbing cursors.
         context.output_mut(|output| {
             if !matches!(
                 output.cursor_icon,
@@ -14732,6 +15289,8 @@ impl eframe::App for TxPlayerApp {
                     | CursorIcon::ResizeVertical
                     | CursorIcon::ResizeNwSe
                     | CursorIcon::ResizeNeSw
+                    | CursorIcon::Text
+                    | CursorIcon::Grabbing
             ) {
                 output.cursor_icon = CursorIcon::Default;
             }
@@ -14739,20 +15298,8 @@ impl eframe::App for TxPlayerApp {
     }
 }
 
-impl Drop for TxPlayerApp {
-    fn drop(&mut self) {
-        if self.ephemeral_session {
-            return;
-        }
-        self.store.save_sync();
-        SessionState {
-            active_library_id: self.store.active_id,
-            queue_ids: self.current_queue.clone(),
-            current_index: self.current_index,
-            position_secs: self.position,
-            view: PersistedView::from_view(self.view),
-        }
-        .save();
+impl TxPlayerApp {
+    fn snapshot_preferences(&self) -> Preferences {
         Preferences {
             volume: self.volume,
             shuffle: self.shuffle,
@@ -14779,7 +15326,48 @@ impl Drop for TxPlayerApp {
             compact_window_size: self.compact_window_size,
             window_pos: self.window_pos,
         }
+    }
+}
+
+impl Drop for TxPlayerApp {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.rg_scan_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        // Wait briefly for any in-flight audio tag writes to finish cleanly before exit.
+        self.tag_editor
+            .wait_for_pending_writes(Duration::from_secs(5));
+        if self.ephemeral_session {
+            return;
+        }
+        self.store.save_sync();
+        SessionState {
+            active_library_id: self.store.active_id,
+            queue_ids: self.current_queue.clone(),
+            current_index: self.current_index,
+            position_secs: self.position,
+            view: PersistedView::from_view(self.view),
+        }
         .save();
+        self.snapshot_preferences().save();
+    }
+}
+
+/// Zero-allocation case-insensitive substring check for ASCII strings (with full Unicode fallback).
+fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        hb.windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
     }
 }
 
@@ -14869,6 +15457,9 @@ fn macos_global_mouse_pos() -> Option<Pos2> {
     unsafe extern "C" {
         fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
         fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
         fn CFRelease(cf: *const std::ffi::c_void);
     }
     unsafe {

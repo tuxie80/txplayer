@@ -4,10 +4,14 @@
 //! and error diagnostics so users can inspect or copy a full report via `F12`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_ENTRIES: usize = 600;
+const MAX_MESSAGE_BYTES: usize = 2048;
+
+static LOG_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -54,18 +58,37 @@ fn format_hms_ms() -> String {
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
+fn truncate_utf8(mut msg: String, max_bytes: usize) -> String {
+    if msg.len() <= max_bytes {
+        return msg;
+    }
+    const SUFFIX: &str = "…";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(msg.len());
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    msg.truncate(end);
+    msg.push_str(SUFFIX);
+    msg
+}
+
 pub fn push(level: LogLevel, message: impl Into<String>) {
     let entry = LogEntry {
         timestamp: format_hms_ms(),
         level,
-        message: message.into(),
+        message: truncate_utf8(message.into(), MAX_MESSAGE_BYTES),
     };
-    if let Ok(mut guard) = store().lock() {
-        if guard.len() >= MAX_LOG_ENTRIES {
-            guard.pop_front();
-        }
-        guard.push_back(entry);
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_LOG_ENTRIES {
+        guard.pop_front();
     }
+    guard.push_back(entry);
+    LOG_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+pub fn generation() -> u64 {
+    LOG_GENERATION.load(Ordering::Acquire)
 }
 
 pub fn info(msg: impl Into<String>) {
@@ -89,14 +112,36 @@ pub fn error(msg: impl Into<String>) {
 }
 
 pub fn snapshot() -> Vec<LogEntry> {
-    store()
-        .lock()
-        .map(|g| g.iter().cloned().collect())
-        .unwrap_or_default()
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().cloned().collect()
 }
 
 pub fn clear() {
-    if let Ok(mut guard) = store().lock() {
-        guard.clear();
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    LOG_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_message_to_2kib_and_increments_generation() {
+        let gen_before = generation();
+        let marker = "CAP_TEST_MARKER:";
+        let huge = format!("{marker}{}", "♪".repeat(1200)); // > 3600 UTF-8 bytes
+        push(LogLevel::Info, huge);
+        let gen_after = generation();
+        assert!(gen_after > gen_before);
+
+        let entries = snapshot();
+        let entry = entries
+            .iter()
+            .rev()
+            .find(|e| e.message.starts_with(marker))
+            .expect("pushed log entry should exist");
+        assert!(entry.message.len() <= MAX_MESSAGE_BYTES);
+        assert!(entry.message.ends_with('…'));
     }
 }

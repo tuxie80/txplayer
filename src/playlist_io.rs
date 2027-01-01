@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::metadata::Track;
+use crate::metadata::{Track, is_cue_file, is_supported};
+
+const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Exports a list of tracks to an extended `.m3u8` (UTF-8) or `.pls` playlist file.
 pub fn export_playlist(dest: &Path, tracks: &[&Track]) -> Result<()> {
@@ -17,12 +19,21 @@ pub fn export_playlist(dest: &Path, tracks: &[&Track]) -> Result<()> {
     } else {
         format_m3u8(tracks)
     };
-    std::fs::write(dest, content)
+    crate::platform::atomic_write_bytes(dest, content.as_bytes())
         .with_context(|| format!("Writing playlist to {}", dest.display()))
+}
+
+fn is_unc_or_network_path(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
 }
 
 /// Parses an `.m3u`, `.m3u8`, or `.pls` file into resolved audio file paths.
 pub fn import_playlist_paths(src: &Path) -> Result<Vec<PathBuf>> {
+    if let Ok(meta) = std::fs::metadata(src)
+        && meta.len() > MAX_PLAYLIST_BYTES
+    {
+        anyhow::bail!("Playlist exceeds 16 MiB limit: {}", src.display());
+    }
     let raw = std::fs::read(src).with_context(|| format!("Reading playlist {}", src.display()))?;
     let text = String::from_utf8_lossy(&raw);
     let base_dir = src.parent().unwrap_or_else(|| Path::new("."));
@@ -41,17 +52,22 @@ pub fn import_playlist_paths(src: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
         let trimmed = entry.trim();
-        if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || lower.starts_with("http://") || lower.starts_with("https://") {
             continue;
         }
         let cleaned = decode_playlist_entry_path(trimmed);
+        // Reject UNC/network share paths so untrusted playlists cannot initiate SMB/NTLMv2 probes.
+        if is_unc_or_network_path(&cleaned) {
+            continue;
+        }
         let candidate = PathBuf::from(&cleaned);
         let resolved = if candidate.is_absolute() {
             candidate
         } else {
             base_dir.join(candidate)
         };
-        if resolved.exists() {
+        if resolved.is_file() && (is_supported(&resolved) || is_cue_file(&resolved)) {
             out.push(resolved);
             continue;
         }
@@ -59,13 +75,17 @@ pub fn import_playlist_paths(src: &Path) -> Result<Vec<PathBuf>> {
         #[cfg(unix)]
         if cleaned.contains('\\') {
             let unix_rel = cleaned.replace('\\', "/");
+            if is_unc_or_network_path(&unix_rel) {
+                continue;
+            }
             let alt = PathBuf::from(&unix_rel);
             let alt_resolved = if alt.is_absolute() {
                 alt
             } else {
                 base_dir.join(alt)
             };
-            if alt_resolved.exists() {
+            if alt_resolved.is_file() && (is_supported(&alt_resolved) || is_cue_file(&alt_resolved))
+            {
                 out.push(alt_resolved);
             }
         }
@@ -129,12 +149,23 @@ pub fn import_playlist_urls(src: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+fn sanitize_playlist_field(s: &str) -> String {
+    s.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
 pub fn format_m3u8(tracks: &[&Track]) -> String {
     let mut out = String::from("#EXTM3U\n");
     for t in tracks {
-        let secs = t.duration.map(|d| d.round() as i64).unwrap_or(-1);
-        out.push_str(&format!("#EXTINF:{secs},{} - {}\n", t.artist, t.title));
-        out.push_str(&format!("{}\n", t.path.display()));
+        let secs = t
+            .duration
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d.round() as i64)
+            .unwrap_or(-1);
+        let artist = sanitize_playlist_field(&t.artist);
+        let title = sanitize_playlist_field(&t.title);
+        let path_str = sanitize_playlist_field(&t.path.to_string_lossy());
+        out.push_str(&format!("#EXTINF:{secs},{artist} - {title}\n"));
+        out.push_str(&format!("{path_str}\n"));
     }
     out
 }
@@ -143,9 +174,16 @@ pub fn format_pls(tracks: &[&Track]) -> String {
     let mut out = String::from("[playlist]\n");
     for (idx, t) in tracks.iter().enumerate() {
         let n = idx + 1;
-        let secs = t.duration.map(|d| d.round() as i64).unwrap_or(-1);
-        out.push_str(&format!("File{n}={}\n", t.path.display()));
-        out.push_str(&format!("Title{n}={} - {}\n", t.artist, t.title));
+        let secs = t
+            .duration
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d.round() as i64)
+            .unwrap_or(-1);
+        let path_str = sanitize_playlist_field(&t.path.to_string_lossy());
+        let artist = sanitize_playlist_field(&t.artist);
+        let title = sanitize_playlist_field(&t.title);
+        out.push_str(&format!("File{n}={path_str}\n"));
+        out.push_str(&format!("Title{n}={artist} - {title}\n"));
         out.push_str(&format!("Length{n}={secs}\n"));
     }
     out.push_str(&format!("NumberOfEntries={}\nVersion=2\n", tracks.len()));
@@ -192,5 +230,59 @@ mod tests {
 
         let pls = "[playlist]\nFile2=/b.flac\nTitle2=B\nFile1=/a.flac\nTitle1=A\nNumberOfEntries=2\nVersion=2\n";
         assert_eq!(parse_pls_entries(pls), vec!["/a.flac", "/b.flac"]);
+    }
+
+    #[test]
+    fn formatters_strip_crlf_line_injection_from_metadata() {
+        let tr = Track {
+            id: 1,
+            path: PathBuf::from("/music/safe.flac"),
+            title: "Song\n/evil/injected.flac".into(),
+            artist: "Artist\r\nFile99=/evil.flac".into(),
+            album: "Alb".into(),
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration: Some(120.0),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            codec: "FLAC".into(),
+            nominal_bitrate: None,
+            cover_path: None,
+            cue_start: None,
+            cue_end: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            lyrics: None,
+            composer: None,
+            conductor: None,
+            orchestra: None,
+            work: None,
+            label: None,
+            catalog_number: None,
+            comment: None,
+            custom_tags: Vec::new(),
+            dr_score: None,
+            integrated_lufs: None,
+            true_peak_dbtp: None,
+            effective_bandwidth_hz: None,
+            authenticity: None,
+            play_count: 0,
+            last_played_at: None,
+            rating: 0,
+            added_at: 0,
+        };
+        let m3u = format_m3u8(&[&tr]);
+        assert_eq!(parse_m3u_entries(&m3u), vec!["/music/safe.flac"]);
+        assert_eq!(m3u.lines().count(), 3);
+
+        let pls = format_pls(&[&tr]);
+        assert_eq!(parse_pls_entries(&pls), vec!["/music/safe.flac"]);
+        assert!(!pls.contains("\nFile99="));
     }
 }

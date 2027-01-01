@@ -120,130 +120,31 @@ Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueN
 Filename: "{app}\txplayer.exe"; Description: "{cm:LaunchProgram,TxPlayer}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; Remove self-contained install data folder, install directory, and any legacy AppData folders cleanly
-Type: filesandordirs; Name: "{app}\data"
-Type: filesandordirs; Name: "{app}"
-Type: filesandordirs; Name: "{localappdata}\TxPlayer"
-Type: filesandordirs; Name: "{userappdata}\TxPlayer"
+; Only remove the install directory if it is empty; never recursively delete arbitrary user files in {app}.
+Type: dirifempty; Name: "{app}"
 
 [Code]
-procedure CleanRegValuesByName(RootKey: Integer; const SubKey, Needle: String);
-var
-  Names: TArrayOfString;
-  I: Integer;
-begin
-  if RegGetValueNames(RootKey, SubKey, Names) then
-  begin
-    for I := 0 to GetArrayLength(Names) - 1 do
-    begin
-      if Pos(Needle, Lowercase(Names[I])) > 0 then
-        RegDeleteValue(RootKey, SubKey, Names[I]);
-    end;
-  end;
-end;
-
-procedure CleanRegValuesByData(RootKey: Integer; const SubKey, Needle: String);
-var
-  Names: TArrayOfString;
-  I: Integer;
-  ValStr: String;
-begin
-  if RegGetValueNames(RootKey, SubKey, Names) then
-  begin
-    for I := 0 to GetArrayLength(Names) - 1 do
-    begin
-      ValStr := '';
-      if RegQueryMultiStringValue(RootKey, SubKey, Names[I], ValStr) or
-         RegQueryStringValue(RootKey, SubKey, Names[I], ValStr) then
-      begin
-        if Pos(Needle, Lowercase(ValStr)) > 0 then
-          RegDeleteValue(RootKey, SubKey, Names[I]);
-      end;
-    end;
-  end;
-end;
-
-procedure CleanOpenWithListForExt(const Ext: String);
-var
-  SubKey, ValStr, MruStr: String;
-  Names: TArrayOfString;
-  I: Integer;
-begin
-  SubKey := 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\' + Ext + '\OpenWithList';
-  if RegGetValueNames(HKCU, SubKey, Names) then
-  begin
-    for I := 0 to GetArrayLength(Names) - 1 do
-    begin
-      if Lowercase(Names[I]) <> 'mrulist' then
-      begin
-        ValStr := '';
-        if RegQueryStringValue(HKCU, SubKey, Names[I], ValStr) then
-        begin
-          if Pos('txplayer.exe', Lowercase(ValStr)) > 0 then
-          begin
-            RegDeleteValue(HKCU, SubKey, Names[I]);
-            if RegQueryStringValue(HKCU, SubKey, 'MRUList', MruStr) then
-            begin
-              StringChangeEx(MruStr, Names[I], '', True);
-              RegWriteStringValue(HKCU, SubKey, 'MRUList', MruStr);
-            end;
-          end;
-        end;
-      end;
-    end;
-  end;
-end;
-
-procedure CleanPrefetchFiles;
-var
-  FindRec: TFindRec;
-  PrefetchDir: String;
-begin
-  PrefetchDir := ExpandConstant('{win}\Prefetch');
-  if FindFirst(PrefetchDir + '\TXPLAYER.EXE-*.pf', FindRec) then
-  begin
-    try
-      repeat
-        DeleteFile(PrefetchDir + '\' + FindRec.Name);
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DeleteData: Integer;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    // Sweep Windows Explorer / Shell MRU & cache registry entries left behind by Windows itself
-    CleanRegValuesByName(HKCU, 'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache', 'txplayer');
-    CleanRegValuesByName(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched', 'txplayer');
-    CleanRegValuesByName(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\ShowJumpView', 'txplayer');
-    CleanRegValuesByName(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppBadgeUpdated', 'txplayer');
-    CleanRegValuesByName(HKCU, 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store', 'txplayer');
-    CleanRegValuesByData(HKCU, 'Software\Microsoft\Windows\CurrentVersion\UFH\SHC', 'txplayer');
-
-    CleanOpenWithListForExt('.flac');
-    CleanOpenWithListForExt('.mp3');
-    CleanOpenWithListForExt('.wav');
-    CleanOpenWithListForExt('.aiff');
-    CleanOpenWithListForExt('.aif');
-    CleanOpenWithListForExt('.m4a');
-    CleanOpenWithListForExt('.aac');
-    CleanOpenWithListForExt('.ogg');
-    CleanOpenWithListForExt('.opus');
-    CleanOpenWithListForExt('.wv');
-    CleanOpenWithListForExt('.ape');
-    CleanOpenWithListForExt('.dsf');
-    CleanOpenWithListForExt('.dff');
-    CleanOpenWithListForExt('.cue');
-    CleanOpenWithListForExt('.iso');
-    CleanOpenWithListForExt('.m3u');
-    CleanOpenWithListForExt('.m3u8');
-    CleanOpenWithListForExt('.pls');
-
-    // Remove Windows Prefetch trace when uninstalling with Administrator privileges
-    CleanPrefetchFiles;
+    if not UninstallSilent then
+    begin
+      DeleteData := MsgBox(
+        'Do you also want to remove your TxPlayer library database, playlists, and settings?' + #13#10 +
+        'Choose No to keep your music library and preferences for future upgrades.',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      );
+      if DeleteData = IDYES then
+      begin
+        DelTree(ExpandConstant('{app}\data'), True, True, True);
+        DelTree(ExpandConstant('{localappdata}\TxPlayer'), True, True, True);
+        DelTree(ExpandConstant('{userappdata}\TxPlayer'), True, True, True);
+        RemoveDir(ExpandConstant('{app}'));
+      end;
+    end;
   end;
 end;

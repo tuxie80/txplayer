@@ -25,6 +25,13 @@ const QTYPE_PTR: u16 = 12;
 const QTYPE_TXT: u16 = 16;
 const QTYPE_SRV: u16 = 33;
 
+const MAX_DNS_NAME_WIRE_LEN: usize = 255;
+const MAX_MDNS_PACKETS: usize = 256;
+const MAX_MDNS_RECORDS: usize = 2048;
+const MAX_RECORDS_PER_PACKET: usize = 256;
+const MAX_FOLLOWUP_NAMES: usize = 8;
+const MAX_MDNS_QUERY_BYTES: usize = 1200;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsRdata {
     A(Ipv4Addr),
@@ -78,11 +85,15 @@ fn encode_dns_name(name: &str, out: &mut Vec<u8>) {
 }
 
 /// Safely decodes an RFC 1035 compressed DNS name, returning `(name, next_offset)`.
+/// Enforces the 255-octet RFC 1035 wire-length cap and rejects forward/cyclic pointers.
 fn read_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
     let mut labels = Vec::new();
     let mut pos = start;
     let mut end_offset = None;
     let mut jumps = 0usize;
+    let mut wire_len = 0usize;
+    let mut visited_ptrs = HashSet::new();
+    visited_ptrs.insert(start);
 
     loop {
         if pos >= pkt.len() || jumps > 16 {
@@ -90,6 +101,9 @@ fn read_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
         }
         let len = pkt[pos];
         if len == 0 {
+            if wire_len + 1 > MAX_DNS_NAME_WIRE_LEN {
+                return None;
+            }
             let final_next = end_offset.unwrap_or(pos + 1);
             return Some((labels.join("."), final_next));
         }
@@ -101,7 +115,7 @@ fn read_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
                 end_offset = Some(pos + 2);
             }
             let ptr = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
-            if ptr >= pkt.len() {
+            if ptr >= pos || ptr >= pkt.len() || !visited_ptrs.insert(ptr) {
                 return None;
             }
             pos = ptr;
@@ -112,6 +126,10 @@ fn read_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
             return None;
         }
         let label_len = len as usize;
+        wire_len = wire_len.saturating_add(1 + label_len);
+        if wire_len >= MAX_DNS_NAME_WIRE_LEN {
+            return None;
+        }
         let label_start = pos + 1;
         let label_end = label_start + label_len;
         if label_end > pkt.len() {
@@ -144,7 +162,7 @@ fn parse_txt_rdata(data: &[u8]) -> Vec<(String, String)> {
 
 /// Parses all resource records (Answer + Authority + Additional) from an mDNS response packet.
 pub fn parse_mdns_packet(pkt: &[u8]) -> Vec<DnsRecord> {
-    if pkt.len() < 12 {
+    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 {
         return Vec::new();
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
@@ -167,6 +185,9 @@ pub fn parse_mdns_packet(pkt: &[u8]) -> Vec<DnsRecord> {
     let mut records: Vec<DnsRecord> = Vec::new();
 
     for _ in 0..total_rr {
+        if records.len() >= MAX_RECORDS_PER_PACKET {
+            break;
+        }
         let Some((name, next)) = read_dns_name(pkt, pos) else {
             break;
         };
@@ -206,6 +227,29 @@ pub fn parse_mdns_packet(pkt: &[u8]) -> Vec<DnsRecord> {
     }
 
     records
+}
+
+fn is_valid_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+}
+
+fn sanitize_raop_txt_field(raw: &str, default_val: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && *c != ';')
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        default_val.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Correlates collected mDNS PTR / SRV / TXT / A records into `LanDevice` endpoints.
@@ -255,9 +299,15 @@ pub fn correlate_mdns_devices(records: &[DnsRecord]) -> Vec<LanDevice> {
         let Some((port, target)) = srv_map.get(&key) else {
             continue;
         };
+        if *port == 0 {
+            continue;
+        }
         let Some(ip) = a_map.get(&target.to_ascii_lowercase()) else {
             continue;
         };
+        if !is_valid_lan_ipv4(*ip) {
+            continue;
+        }
         let txt = txt_map.get(&key);
         let friendly = txt
             .and_then(|m| m.get("fn"))
@@ -300,9 +350,15 @@ pub fn correlate_mdns_devices(records: &[DnsRecord]) -> Vec<LanDevice> {
         let Some((port, target)) = srv_map.get(&key) else {
             continue;
         };
+        if *port == 0 {
+            continue;
+        }
         let Some(ip) = a_map.get(&target.to_ascii_lowercase()) else {
             continue;
         };
+        if !is_valid_lan_ipv4(*ip) {
+            continue;
+        }
         let txt = txt_map.get(&key);
         let raw_label = inst.split('.').next().unwrap_or("AirPlay Speaker");
         // RAOP instance names typically look like `AABBCCDDEEFF@Living Room`
@@ -318,12 +374,12 @@ pub fn correlate_mdns_devices(records: &[DnsRecord]) -> Vec<LanDevice> {
             .cloned();
         let cn = txt
             .and_then(|m| m.get("cn"))
-            .map(|s| s.as_str())
-            .unwrap_or("0,1");
+            .map(|s| sanitize_raop_txt_field(s, "0,1"))
+            .unwrap_or_else(|| "0,1".into());
         let et = txt
             .and_then(|m| m.get("et"))
-            .map(|s| s.as_str())
-            .unwrap_or("0");
+            .map(|s| sanitize_raop_txt_field(s, "0"))
+            .unwrap_or_else(|| "0".into());
         let id = format!("lan://airplay/{ip}:{port}");
         if seen_ids.insert(id.clone()) {
             out.push(LanDevice {
@@ -343,6 +399,32 @@ pub fn correlate_mdns_devices(records: &[DnsRecord]) -> Vec<LanDevice> {
     out
 }
 
+fn build_capped_followup_query(names: &[&str], qtype: u16) -> Option<Vec<u8>> {
+    let mut selected: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut est_bytes = 12usize;
+    for &name in names {
+        if selected.len() >= MAX_FOLLOWUP_NAMES {
+            break;
+        }
+        let lc = name.to_ascii_lowercase();
+        if !seen.insert(lc) {
+            continue;
+        }
+        let wire_add = name.len().saturating_add(2).saturating_add(4);
+        if est_bytes + wire_add > MAX_MDNS_QUERY_BYTES {
+            break;
+        }
+        est_bytes += wire_add;
+        selected.push(name);
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let pkt = build_mdns_query(&selected, qtype, true);
+    (pkt.len() <= MAX_MDNS_QUERY_BYTES).then_some(pkt)
+}
+
 /// Runs a short mDNS discovery sweep for Chromecast (`_googlecast._tcp.local`)
 /// and AirPlay RAOP (`_raop._tcp.local`) receivers on the local network.
 pub fn discover_mdns_devices(timeout: Duration) -> Result<Vec<LanDevice>> {
@@ -356,10 +438,14 @@ pub fn discover_mdns_devices(timeout: Duration) -> Result<Vec<LanDevice>> {
     let started = Instant::now();
     let half = timeout / 2;
     let mut records: Vec<DnsRecord> = Vec::new();
+    let mut packets_received = 0usize;
     let mut followed_up = false;
     let mut buf = [0u8; 4096];
 
-    while started.elapsed() < timeout {
+    while started.elapsed() < timeout
+        && packets_received < MAX_MDNS_PACKETS
+        && records.len() < MAX_MDNS_RECORDS
+    {
         if !followed_up && started.elapsed() >= half {
             followed_up = true;
             // Send targeted SRV/TXT/A follow-ups for any instances whose details haven't arrived yet
@@ -391,21 +477,22 @@ pub fn discover_mdns_devices(timeout: Duration) -> Result<Vec<LanDevice>> {
                     _ => {}
                 }
             }
-            if !missing_srv.is_empty() {
-                let q_srv = build_mdns_query(&missing_srv, QTYPE_SRV, true);
-                let q_txt = build_mdns_query(&missing_srv, QTYPE_TXT, true);
+            if let Some(q_srv) = build_capped_followup_query(&missing_srv, QTYPE_SRV) {
                 let _ = sock.send_to(&q_srv, (MDNS_MULTICAST_IP, MDNS_PORT));
+            }
+            if let Some(q_txt) = build_capped_followup_query(&missing_srv, QTYPE_TXT) {
                 let _ = sock.send_to(&q_txt, (MDNS_MULTICAST_IP, MDNS_PORT));
             }
-            if !missing_a.is_empty() {
-                let q_a = build_mdns_query(&missing_a, QTYPE_A, true);
+            if let Some(q_a) = build_capped_followup_query(&missing_a, QTYPE_A) {
                 let _ = sock.send_to(&q_a, (MDNS_MULTICAST_IP, MDNS_PORT));
             }
         }
 
         match sock.recv_from(&mut buf) {
             Ok((n, _)) => {
-                records.extend(parse_mdns_packet(&buf[..n]));
+                packets_received += 1;
+                let remaining = MAX_MDNS_RECORDS.saturating_sub(records.len());
+                records.extend(parse_mdns_packet(&buf[..n]).into_iter().take(remaining));
             }
             Err(_) => continue,
         }
@@ -431,8 +518,9 @@ mod tests {
 
     #[test]
     fn parses_compressed_mdns_response_and_correlates_cast_and_airplay() {
-        // Construct a synthetic mDNS packet with PTR + SRV + TXT + A for Chromecast
+        // Construct a synthetic mDNS response packet (QR=1, AA=1) with PTR + SRV + TXT + A for Chromecast
         let mut pkt = vec![0u8; 12];
+        pkt[2] = 0x84; // QR=1 (response), AA=1
         pkt[6..8].copy_from_slice(&4u16.to_be_bytes()); // ANCOUNT = 4
 
         let push_rr = |pkt: &mut Vec<u8>, name: &str, rtype: u16, rdata: &[u8]| {
@@ -508,5 +596,85 @@ mod tests {
         assert_eq!(ap.name, "Studio Klipsch");
         assert_eq!(ap.address, "192.168.1.88:5000");
         assert_eq!(ap.model.as_deref(), Some("ShairportSync"));
+    }
+
+    #[test]
+    fn read_dns_name_enforces_255_byte_cap_and_rejects_pointer_amplification() {
+        // Five 60-byte labels = 305 wire bytes > RFC 1035 255-byte limit
+        let mut long_pkt = vec![0u8; 12];
+        for _ in 0..5 {
+            long_pkt.push(60);
+            long_pkt.extend_from_slice(&[b'a'; 60]);
+        }
+        long_pkt.push(0);
+        assert!(read_dns_name(&long_pkt, 12).is_none());
+
+        // Self-referencing pointer cycle (offset 12 -> label -> ptr back to 12)
+        let mut cycle_pkt = vec![0u8; 12];
+        cycle_pkt.push(3);
+        cycle_pkt.extend_from_slice(b"abc");
+        cycle_pkt.extend_from_slice(&[0xC0, 12]);
+        assert!(read_dns_name(&cycle_pkt, 12).is_none());
+
+        // Forward pointer amplification chain (offset 12 -> 18) must be rejected
+        let mut fwd_pkt = vec![0u8; 12];
+        fwd_pkt.push(3);
+        fwd_pkt.extend_from_slice(b"abc");
+        fwd_pkt.extend_from_slice(&[0xC0, 18]);
+        fwd_pkt.push(3);
+        fwd_pkt.extend_from_slice(b"def");
+        fwd_pkt.push(0);
+        assert!(read_dns_name(&fwd_pkt, 12).is_none());
+    }
+
+    #[test]
+    fn parse_mdns_packet_ignores_query_packets_with_qr_zero() {
+        let mut pkt = vec![0u8; 12];
+        pkt[2] = 0x00; // QR = 0 (query, not response)
+        pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
+        encode_dns_name("speaker.local", &mut pkt);
+        pkt.extend_from_slice(&QTYPE_A.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[192, 168, 1, 55]);
+        assert!(parse_mdns_packet(&pkt).is_empty());
+    }
+
+    #[test]
+    fn correlate_mdns_devices_rejects_loopback_non_lan_and_zero_port() {
+        let recs = vec![
+            DnsRecord {
+                name: SERVICE_GOOGLECAST.into(),
+                rdata: DnsRdata::Ptr("Evil._googlecast._tcp.local".into()),
+            },
+            DnsRecord {
+                name: "Evil._googlecast._tcp.local".into(),
+                rdata: DnsRdata::Srv {
+                    port: 8009,
+                    target: "loopback.local".into(),
+                },
+            },
+            DnsRecord {
+                name: "loopback.local".into(),
+                rdata: DnsRdata::A(Ipv4Addr::new(127, 0, 0, 1)),
+            },
+            DnsRecord {
+                name: SERVICE_RAOP.into(),
+                rdata: DnsRdata::Ptr("ZeroPort._raop._tcp.local".into()),
+            },
+            DnsRecord {
+                name: "ZeroPort._raop._tcp.local".into(),
+                rdata: DnsRdata::Srv {
+                    port: 0,
+                    target: "lan.local".into(),
+                },
+            },
+            DnsRecord {
+                name: "lan.local".into(),
+                rdata: DnsRdata::A(Ipv4Addr::new(192, 168, 1, 90)),
+            },
+        ];
+        assert!(correlate_mdns_devices(&recs).is_empty());
     }
 }

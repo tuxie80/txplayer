@@ -15,7 +15,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -715,10 +715,36 @@ impl Default for LiveStreamFormat {
     }
 }
 
+/// Connects a TCP socket to `addr` (`host:port`) with a bounded connect timeout so offline
+/// or blackholed LAN IPs never stall for OS SYN-retransmit durations (20–120 s).
+pub(crate) fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .with_context(|| format!("Resolving {addr}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("No socket addresses resolved for {addr}"));
+    }
+    let per_addr = (timeout / addrs.len().min(4) as u32).max(Duration::from_millis(500));
+    let mut last_err = None;
+    for sock_addr in addrs {
+        match TcpStream::connect_timeout(&sock_addr, per_addr) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("Failed to connect to {addr}")))
+        .with_context(|| format!("Connecting to {addr}"))
+}
+
 /// Multi-client lossless PCM/WAV broadcast hub.
+const MAX_HUB_SUBSCRIBERS: usize = 8;
+
 pub struct LiveAudioHub {
     format: Mutex<LiveStreamFormat>,
-    clients: Mutex<Vec<Sender<Vec<u8>>>>,
+    clients: Mutex<Vec<Sender<Arc<[u8]>>>>,
 }
 
 static WEB_SINK_HUB: OnceLock<Arc<LiveAudioHub>> = OnceLock::new();
@@ -783,21 +809,34 @@ impl LiveAudioHub {
         self.clients.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    pub fn subscribe(&self) -> (LiveStreamFormat, Receiver<Vec<u8>>) {
+    pub fn try_subscribe(&self) -> Option<(LiveStreamFormat, Receiver<Arc<[u8]>>)> {
         let fmt = self.format();
         let (tx, rx) = bounded(128);
-        if let Ok(mut clients) = self.clients.lock() {
-            clients.push(tx);
+        let mut clients = self.clients.lock().ok()?;
+        if clients.len() >= MAX_HUB_SUBSCRIBERS {
+            return None;
         }
-        (fmt, rx)
+        clients.push(tx);
+        Some((fmt, rx))
     }
 
-    pub fn broadcast_pcm(&self, chunk: Vec<u8>) {
-        if chunk.is_empty() {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn subscribe(&self) -> (LiveStreamFormat, Receiver<Arc<[u8]>>) {
+        if let Some(sub) = self.try_subscribe() {
+            sub
+        } else {
+            let (_tx, rx) = bounded(1);
+            (self.format(), rx)
+        }
+    }
+
+    pub fn broadcast_pcm(&self, chunk: impl Into<Arc<[u8]>>) {
+        let shared: Arc<[u8]> = chunk.into();
+        if shared.is_empty() {
             return;
         }
         if let Ok(mut clients) = self.clients.lock() {
-            clients.retain(|tx| match tx.try_send(chunk.clone()) {
+            clients.retain(|tx| match tx.try_send(Arc::clone(&shared)) {
                 Ok(()) => true,
                 Err(crossbeam_channel::TrySendError::Full(_)) => true,
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
@@ -874,15 +913,22 @@ pub fn serve_live_wav_http_client(
         "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nCache-Control: no-store\r\nAccept-Ranges: none\r\n{extra}Connection: close\r\n\r\n"
     );
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-    if stream.write_all(resp_hdr.as_bytes()).is_err() {
-        return;
-    }
     if head_only {
-        let _ = stream.flush();
+        if stream.write_all(resp_hdr.as_bytes()).is_ok() {
+            let _ = stream.flush();
+        }
         return;
     }
 
-    let (fmt, rx) = hub.subscribe();
+    let Some((fmt, rx)) = hub.try_subscribe() else {
+        let _ = stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    };
+    if stream.write_all(resp_hdr.as_bytes()).is_err() {
+        return;
+    }
     let wav_hdr = build_streaming_wav_header(fmt.sample_rate, fmt.channels, fmt.bits_per_sample);
     if stream.write_all(&wav_hdr).is_err() {
         return;
@@ -1012,12 +1058,34 @@ struct DlnaHttpServer {
     running: Arc<AtomicBool>,
     port: u16,
     lan_ip: String,
+    token: String,
     passthrough: Arc<Mutex<Option<PassthroughFileSpec>>>,
-    _join: Option<JoinHandle<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+fn generate_capability_token() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl DlnaHttpServer {
     fn start(hub: Arc<LiveAudioHub>, passthrough_spec: Option<PassthroughFileSpec>) -> Result<Self> {
+        const MAX_DLNA_CLIENTS: usize = 16;
         let listener =
             TcpListener::bind("0.0.0.0:0").context("Binding local HTTP audio stream port")?;
         let port = listener.local_addr()?.port();
@@ -1025,6 +1093,9 @@ impl DlnaHttpServer {
         let lan_ip = effective_lan_ip();
         let running = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&running);
+        let token = generate_capability_token();
+        let expected_token = Arc::new(token.clone());
+        let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let passthrough = Arc::new(Mutex::new(passthrough_spec));
         let pt_arc = Arc::clone(&passthrough);
 
@@ -1034,30 +1105,78 @@ impl DlnaHttpServer {
                 while flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut sock, _)) => {
+                            if active_clients.load(Ordering::Acquire) >= MAX_DLNA_CLIENTS {
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            active_clients.fetch_add(1, Ordering::AcqRel);
                             let h = Arc::clone(&hub);
                             let pt = Arc::clone(&pt_arc);
-                            let _ = thread::Builder::new()
+                            let tok = Arc::clone(&expected_token);
+                            let clients_cnt = Arc::clone(&active_clients);
+                            let spawned = thread::Builder::new()
                                 .name("txplayer-dlna-client".into())
                                 .spawn(move || {
+                                    struct DecGuard(Arc<std::sync::atomic::AtomicUsize>);
+                                    impl Drop for DecGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let _dec = DecGuard(clients_cnt);
                                     let _ = sock.set_read_timeout(Some(Duration::from_millis(800)));
-                                    let mut buf = [0u8; 2048];
-                                    let n = sock.read(&mut buf).unwrap_or(0);
-                                    if n == 0 {
+                                    let mut buf = [0u8; 4096];
+                                    let mut total = 0usize;
+                                    while total < buf.len() {
+                                        match sock.read(&mut buf[total..]) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                total += n;
+                                                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    if total == 0 {
                                         return;
                                     }
-                                    let req = String::from_utf8_lossy(&buf[..n]);
+                                    let req = String::from_utf8_lossy(&buf[..total]);
                                     let line = req.lines().next().unwrap_or("");
                                     let mut parts = line.split_whitespace();
                                     let method = parts.next().unwrap_or("GET");
                                     let target = parts.next().unwrap_or("/");
-                                    let path = target.split('?').next().unwrap_or("/");
+                                    let raw_path = target.split('?').next().unwrap_or("/");
                                     let head_only = method.eq_ignore_ascii_case("HEAD");
 
-                                    if path.starts_with("/cover/") {
+                                    // Verify unguessable per-session capability prefix `/<token>/...`
+                                    let Some(after_slash) = raw_path.strip_prefix('/') else {
+                                        let _ = sock.write_all(
+                                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        );
+                                        return;
+                                    };
+                                    let Some((req_tok, sub_path)) = after_slash.split_once('/') else {
+                                        let _ = sock.write_all(
+                                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        );
+                                        return;
+                                    };
+                                    if !constant_time_eq(req_tok.as_bytes(), tok.as_bytes()) {
+                                        let _ = sock.write_all(
+                                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        );
+                                        return;
+                                    }
+
+                                    if sub_path.starts_with("cover/") {
                                         serve_cover_http_client(&mut sock, head_only);
                                         return;
                                     }
-                                    if path.starts_with("/file/") {
+                                    if sub_path.starts_with("file/") {
                                         let range_hdr = req.lines().find_map(|l| {
                                             let (k, v) = l.split_once(':')?;
                                             k.trim()
@@ -1080,8 +1199,17 @@ impl DlnaHttpServer {
                                         }
                                         return;
                                     }
-                                    serve_live_wav_http_client(&mut sock, &h, head_only, true);
+                                    if sub_path.starts_with("stream/") {
+                                        serve_live_wav_http_client(&mut sock, &h, head_only, true);
+                                        return;
+                                    }
+                                    let _ = sock.write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
                                 });
+                            if spawned.is_err() {
+                                active_clients.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -1098,21 +1226,31 @@ impl DlnaHttpServer {
             running,
             port,
             lan_ip,
+            token,
             passthrough,
-            _join: join,
+            join,
         })
     }
 
     fn stream_url(&self, stream_gen: u64) -> String {
-        format!("http://{}:{}/stream/{stream_gen}.wav", self.lan_ip, self.port)
+        format!(
+            "http://{}:{}/{}/stream/{stream_gen}.wav",
+            self.lan_ip, self.port, self.token
+        )
     }
 
     fn file_url(&self, stream_gen: u64, ext: &str) -> String {
-        format!("http://{}:{}/file/{stream_gen}.{ext}", self.lan_ip, self.port)
+        format!(
+            "http://{}:{}/{}/file/{stream_gen}.{ext}",
+            self.lan_ip, self.port, self.token
+        )
     }
 
     fn cover_url(&self, meta_gen: u64) -> String {
-        format!("http://{}:{}/cover/{meta_gen}.jpg", self.lan_ip, self.port)
+        format!(
+            "http://{}:{}/{}/cover/{meta_gen}.jpg",
+            self.lan_ip, self.port, self.token
+        )
     }
 
     #[allow(dead_code)]
@@ -1126,6 +1264,9 @@ impl DlnaHttpServer {
 impl Drop for DlnaHttpServer {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }
 
@@ -1153,9 +1294,11 @@ pub fn discover_upnp_renderers(timeout: Duration) -> Result<Vec<LanDevice>> {
     let mut buf = [0u8; 2048];
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
+            Ok((n, src)) => {
                 let text = String::from_utf8_lossy(&buf[..n]);
-                if let Some(loc) = parse_ssdp_location(&text) {
+                if let Some(loc) = parse_ssdp_location(&text)
+                    && ssdp_location_matches_sender(&loc, src.ip())
+                {
                     locations.insert(loc);
                 }
             }
@@ -1194,96 +1337,141 @@ struct ParsedHttpUrl {
     path: String,
 }
 
-fn parse_http_url(url: &str) -> Result<ParsedHttpUrl> {
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("Only http:// URLs are supported for UPnP ({url})"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
-        None => (authority.to_string(), 80),
-    };
-    if host.is_empty() {
-        return Err(anyhow!("Empty host in URL: {url}"));
+/// Verifies that an SSDP `LOCATION` URL targets the exact non-loopback LAN IP that sent the
+/// UDP announcement, preventing LAN peers from triggering SSRF against `127.0.0.1` or other hosts.
+pub(crate) fn ssdp_location_matches_sender(location_url: &str, sender_ip: std::net::IpAddr) -> bool {
+    if sender_ip.is_loopback() || sender_ip.is_unspecified() || sender_ip.is_multicast() {
+        return false;
     }
-    Ok(ParsedHttpUrl {
-        host,
-        port,
-        path: path.to_string(),
-    })
+    let Ok(parsed) = url::Url::parse(location_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && std::net::IpAddr::V4(ip) == sender_ip
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            !ip.is_loopback() && !ip.is_unspecified() && std::net::IpAddr::V6(ip) == sender_ip
+        }
+        _ => false,
+    }
 }
 
-fn resolve_relative_url(base_url: &str, rel: &str) -> String {
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(anyhow!("Control character in UPnP URL"));
+    }
+    let parsed = url::Url::parse(trimmed).context("Parsing UPnP HTTP URL")?;
+    if parsed.scheme() != "http" {
+        return Err(anyhow!("Only http:// URLs are supported for UPnP"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("Empty host in UPnP URL"))?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    if host.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        || path.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
+        return Err(anyhow!("Invalid CRLF in UPnP URL"));
+    }
+    Ok(ParsedHttpUrl { host, port, path })
+}
+
+/// Resolves a UPnP `<controlURL>` relative to `base_url` while enforcing strict same-origin
+/// (same host and port) so a malicious device XML cannot redirect SOAP POSTs to `127.0.0.1` or
+/// another host.
+fn resolve_relative_url(base_url: &str, rel: &str) -> Option<String> {
     let rel = rel.trim();
-    if rel.starts_with("http://") || rel.starts_with("https://") {
-        return rel.to_string();
+    if rel.is_empty() || rel.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
     }
-    let Ok(parsed) = parse_http_url(base_url) else {
-        return rel.to_string();
-    };
-    let origin = if parsed.port == 80 {
-        format!("http://{}", parsed.host)
-    } else {
-        format!("http://{}:{}", parsed.host, parsed.port)
-    };
-    if rel.starts_with('/') {
-        format!("{origin}{rel}")
-    } else {
-        let base_dir = match parsed.path.rfind('/') {
-            Some(i) => &parsed.path[..=i],
-            None => "/",
-        };
-        format!("{origin}{base_dir}{rel}")
+    let base = url::Url::parse(base_url.trim()).ok()?;
+    let resolved = base.join(rel).ok()?;
+    if resolved.scheme() != "http"
+        || resolved.host_str() != base.host_str()
+        || resolved.port_or_known_default() != base.port_or_known_default()
+    {
+        return None;
     }
+    Some(resolved.to_string())
 }
 
 fn http_get_text(url: &str, timeout: Duration) -> Result<String> {
+    const MAX_UPNP_XML_BYTES: u64 = 512 * 1024;
     let parsed = parse_http_url(url)?;
     let addr = format!("{}:{}", parsed.host, parsed.port);
-    let mut stream = TcpStream::connect(&addr).with_context(|| format!("Connecting to {addr}"))?;
+    let mut stream = connect_tcp_with_timeout(&addr, timeout)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: TxPlayer/1.12 UPnP/1.0\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: TxPlayer/1.13 UPnP/1.0\r\nConnection: close\r\n\r\n",
         parsed.path, parsed.host, parsed.port
     );
     stream.write_all(req.as_bytes())?;
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .unwrap_or(("", text.as_ref()));
+    let _ = stream.take(MAX_UPNP_XML_BYTES).read_to_end(&mut raw);
+    let (hdr_bytes, body_bytes) = split_http_head_body_bytes(&raw);
+    let headers = String::from_utf8_lossy(hdr_bytes);
     if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        Ok(decode_chunked_body(body))
+        let decoded = decode_chunked_bytes(body_bytes);
+        Ok(String::from_utf8_lossy(&decoded).into_owned())
     } else {
-        Ok(body.to_string())
+        Ok(String::from_utf8_lossy(body_bytes).into_owned())
     }
 }
 
-fn decode_chunked_body(body: &str) -> String {
-    let mut out = String::new();
-    let mut rest = body;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
+fn split_http_head_body_bytes(raw: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        (&[], raw)
+    }
+}
+
+/// Byte-level HTTP/1.1 chunked transfer decoder (never slices UTF-8 strings on raw byte offsets).
+pub(crate) fn decode_chunked_bytes(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(rel) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + rel]).unwrap_or("");
         let hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(len) = usize::from_str_radix(hex, 16) else {
             break;
         };
+        pos += rel + 2;
         if len == 0 {
             break;
         }
-        let take = len.min(after.len());
-        out.push_str(&after[..take]);
-        rest = after.get(take..).unwrap_or("");
-        rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+        let end = pos.saturating_add(len).min(body.len());
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
     }
     if out.is_empty() {
-        body.to_string()
+        body.to_vec()
     } else {
         out
     }
@@ -1301,11 +1489,11 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1338,9 +1526,9 @@ pub fn parse_upnp_device_xml(location_url: &str, xml: &str) -> Result<LanDevice>
             extract_xml_tag(block, "controlURL"),
         ) {
             if stype.contains("AVTransport") {
-                av_transport_url = Some(resolve_relative_url(location_url, &ctrl));
+                av_transport_url = resolve_relative_url(location_url, &ctrl);
             } else if stype.contains("RenderingControl") {
-                rendering_control_url = Some(resolve_relative_url(location_url, &ctrl));
+                rendering_control_url = resolve_relative_url(location_url, &ctrl);
             }
         }
         cursor = &rest[s_end + 10..];
@@ -1381,7 +1569,7 @@ fn upnp_soap_post(
 ) -> Result<String> {
     let parsed = parse_http_url(control_url)?;
     let addr = format!("{}:{}", parsed.host, parsed.port);
-    let mut stream = TcpStream::connect(&addr)
+    let mut stream = connect_tcp_with_timeout(&addr, Duration::from_secs(3))
         .with_context(|| format!("Connecting to UPnP control endpoint {addr}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -1404,7 +1592,7 @@ fn upnp_soap_post(
     );
     stream.write_all(req.as_bytes())?;
     let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
+    let _ = stream.take(256 * 1024).read_to_end(&mut resp);
     let text = String::from_utf8_lossy(&resp).into_owned();
     let status = text.lines().next().unwrap_or("");
     if !status.contains("200") {
@@ -1584,6 +1772,20 @@ impl TxLinkStreamHeader {
     }
 }
 
+fn sanitize_lan_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn discover_txlink_receivers(timeout: Duration) -> Result<Vec<LanDevice>> {
     let sock = UdpSocket::bind("0.0.0.0:0").context("Binding TxLink discovery socket")?;
     let _ = sock.set_broadcast(true);
@@ -1605,18 +1807,21 @@ pub fn discover_txlink_receivers(timeout: Duration) -> Result<Vec<LanDevice>> {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
                 if let Ok(info) = serde_json::from_slice::<TxLinkAnnounce>(&buf[..n]) {
+                    if info.port == 0 {
+                        continue;
+                    }
                     let ip = src.ip();
                     let address = format!("{ip}:{}", info.port);
                     let id = format!("lan://txlink/{address}");
                     if seen.insert(id.clone()) {
                         devices.push(LanDevice {
                             id,
-                            name: info.name,
+                            name: sanitize_lan_label(&info.name, "TxLink Receiver"),
                             protocol: LanProtocol::TxLink,
                             address,
                             control_url: None,
                             rendering_url: None,
-                            model: Some(info.output_device),
+                            model: Some(sanitize_lan_label(&info.output_device, "System Default")),
                             max_sample_rate: info.max_sample_rate.clamp(44_100, 384_000),
                             manual: false,
                         });
@@ -1668,6 +1873,8 @@ pub struct TxLinkReceiverStatus {
 pub struct TxLinkReceiverServer {
     running: Arc<AtomicBool>,
     status: Arc<Mutex<TxLinkReceiverStatus>>,
+    udp_join: Option<JoinHandle<()>>,
+    tcp_join: Option<JoinHandle<()>>,
 }
 
 impl TxLinkReceiverServer {
@@ -1675,6 +1882,8 @@ impl TxLinkReceiverServer {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(TxLinkReceiverStatus::default())),
+            udp_join: None,
+            tcp_join: None,
         }
     }
 
@@ -1692,6 +1901,12 @@ impl TxLinkReceiverServer {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(j) = self.udp_join.take() {
+            let _ = j.join();
+        }
+        if let Some(j) = self.tcp_join.take() {
+            let _ = j.join();
+        }
         if let Ok(mut st) = self.status.lock() {
             st.running = false;
             st.connected_peer = None;
@@ -1744,17 +1959,25 @@ impl TxLinkReceiverServer {
             .clone()
             .or_else(crate::audio::default_output_device_name)
             .unwrap_or_else(|| "System Default".into());
-        let _ = thread::Builder::new()
+        self.udp_join = thread::Builder::new()
             .name("txlink-udp-announce".into())
             .spawn(move || {
                 if let Ok(udp) = UdpSocket::bind(("0.0.0.0", TXLINK_DISCOVERY_PORT)) {
                     let _ = udp.join_multicast_v4(&TXLINK_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
                     let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
                     let mut buf = [0u8; 256];
+                    let mut last_reply: Option<Instant> = None;
                     while udp_flag.load(Ordering::Relaxed) {
                         if let Ok((n, src)) = udp.recv_from(&mut buf)
                             && &buf[..n] == TXLINK_DISCOVER_PROBE
                         {
+                            let now = Instant::now();
+                            if last_reply
+                                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(200))
+                            {
+                                continue;
+                            }
+                            last_reply = Some(now);
                             let payload = TxLinkAnnounce {
                                 name: ann_name.clone(),
                                 port,
@@ -1767,12 +1990,13 @@ impl TxLinkReceiverServer {
                         }
                     }
                 }
-            });
+            })
+            .ok();
 
         // 2) TCP Audio Stream Acceptor thread
         let tcp_flag = Arc::clone(&flag);
         let status_arc = Arc::clone(&self.status);
-        let _ = thread::Builder::new()
+        self.tcp_join = thread::Builder::new()
             .name("txlink-receiver".into())
             .spawn(move || {
                 while tcp_flag.load(Ordering::Relaxed) {
@@ -1796,7 +2020,8 @@ impl TxLinkReceiverServer {
                         }
                     }
                 }
-            });
+            })
+            .ok();
     }
 }
 
@@ -1822,13 +2047,18 @@ fn handle_txlink_receiver_session(
     let Ok(cfg) = TxLinkStreamHeader::decode(&hdr_buf) else {
         return;
     };
+    if cfg.sample_fmt != 1 {
+        return;
+    }
 
+    // Never allow a remote unauthenticated client header bit to escalate exclusive hardware lock
+    // beyond the local receiver's `exclusive_default` policy.
     let Ok((cpal_stream, mut prod, flush_gen, active_rate, dev_name, _guard)) =
         open_receiver_cpal_stream(
             preferred_local_device,
             cfg.sample_rate,
             cfg.channels,
-            exclusive_default || cfg.exclusive(),
+            exclusive_default && cfg.exclusive(),
         )
     else {
         if let Ok(mut st) = status.lock() {
@@ -1849,6 +2079,8 @@ fn handle_txlink_receiver_session(
     }
 
     let mut started = false;
+    let mut paused = false;
+    let mut last_activity = Instant::now();
     let prebuffer_samples = ((active_rate as usize) * (cfg.channels as usize) * 80) / 1000;
     let mut payload_buf = Vec::<u8>::with_capacity(16_384);
     let mut samples_buf = Vec::<f32>::with_capacity(4096);
@@ -1856,11 +2088,23 @@ fn handle_txlink_receiver_session(
     while running.load(Ordering::Relaxed) {
         let mut ptype = [0u8; 1];
         match stream.read_exact(&mut ptype) {
-            Ok(()) => {}
+            Ok(()) => {
+                last_activity = Instant::now();
+            }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                // Drop idle sessions (30s active, 5min paused) so a stalled client cannot permanently
+                // lock the receiver and its audio device.
+                let idle_limit = if paused {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_secs(30)
+                };
+                if last_activity.elapsed() > idle_limit {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
@@ -1882,7 +2126,8 @@ fn handle_txlink_receiver_session(
                 }
                 samples_buf.clear();
                 for chunk in payload_buf.as_chunks::<4>().0 {
-                    samples_buf.push(f32::from_le_bytes(*chunk));
+                    let s = f32::from_le_bytes(*chunk);
+                    samples_buf.push(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
                 }
 
                 let mut offset = 0;
@@ -1892,6 +2137,7 @@ fn handle_txlink_receiver_session(
                     if !started && prod.occupied_len() >= prebuffer_samples {
                         let _ = cpal_stream.play();
                         started = true;
+                        paused = false;
                     }
                     if pushed == 0 {
                         thread::sleep(Duration::from_millis(2));
@@ -1900,6 +2146,7 @@ fn handle_txlink_receiver_session(
                 if !started && prod.occupied_len() >= prebuffer_samples {
                     let _ = cpal_stream.play();
                     started = true;
+                    paused = false;
                 }
             }
             PKT_CONTROL => {
@@ -1911,8 +2158,10 @@ fn handle_txlink_receiver_session(
                     CTRL_PAUSE => {
                         let _ = cpal_stream.pause();
                         started = false;
+                        paused = true;
                     }
                     CTRL_RESUME => {
+                        paused = false;
                         let _ = cpal_stream.play();
                         started = true;
                     }
@@ -2254,7 +2503,7 @@ pub fn open_lan_output_stream(
 
     let backend = match device.protocol {
         LanProtocol::TxLink => {
-            let mut tcp = TcpStream::connect(&device.address)
+            let mut tcp = connect_tcp_with_timeout(&device.address, Duration::from_secs(3))
                 .with_context(|| format!("Connecting to TxLink receiver at {}", device.address))?;
             let _ = tcp.set_nodelay(true);
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
@@ -2293,7 +2542,7 @@ pub fn open_lan_output_stream(
             let mut peers = Vec::new();
             let mut last_err = None;
             for member in enabled {
-                match TcpStream::connect(&member.address) {
+                match connect_tcp_with_timeout(&member.address, Duration::from_secs(3)) {
                     Ok(mut tcp) => {
                         let _ = tcp.set_nodelay(true);
                         let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
@@ -2877,12 +3126,12 @@ pub fn open_lan_output_stream(
                     } => {
                         if passthrough.is_none() {
                             encode_pcm_bytes(&out_f32, *bits, &mut pcm_bytes);
-                            hub.broadcast_pcm(pcm_bytes.clone());
+                            hub.broadcast_pcm(pcm_bytes.as_slice());
                         }
                     }
                     LanBackend::WebSink { hub } => {
                         encode_pcm_bytes(&out_f32, 16, &mut pcm_bytes);
-                        hub.broadcast_pcm(pcm_bytes.clone());
+                        hub.broadcast_pcm(pcm_bytes.as_slice());
                     }
                     LanBackend::Chromecast {
                         hub,
@@ -2892,7 +3141,7 @@ pub fn open_lan_output_stream(
                     } => {
                         if passthrough.is_none() {
                             encode_pcm_bytes(&out_f32, *bits, &mut pcm_bytes);
-                            hub.broadcast_pcm(pcm_bytes.clone());
+                            hub.broadcast_pcm(pcm_bytes.as_slice());
                         }
                     }
                     LanBackend::AirPlay { client } => {
@@ -3042,7 +3291,7 @@ mod tests {
     }
 
     #[test]
-    fn live_audio_hub_broadcasts_and_resets_generation() {
+    fn live_audio_hub_broadcasts_caps_subscribers_and_resets_generation() {
         let hub = Arc::new(LiveAudioHub::new());
         let g1 = hub.configure(48_000, 2, 16);
         let (fmt, rx) = hub.subscribe();
@@ -3050,10 +3299,27 @@ mod tests {
         assert_eq!(fmt.generation, g1);
         assert_eq!(hub.client_count(), 1);
         hub.broadcast_pcm(vec![1, 2, 3, 4]);
-        assert_eq!(rx.try_recv().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(rx.try_recv().unwrap().as_ref(), &[1, 2, 3, 4]);
+
+        // Cap active subscribers at MAX_HUB_SUBSCRIBERS (8)
+        let mut extra_rxs = Vec::new();
+        for _ in 1..MAX_HUB_SUBSCRIBERS {
+            let (_f, r) = hub.try_subscribe().expect("within subscriber cap");
+            extra_rxs.push(r);
+        }
+        assert_eq!(hub.client_count(), MAX_HUB_SUBSCRIBERS);
+        assert!(hub.try_subscribe().is_none(), "subscriber cap must reject overflow");
+        drop(extra_rxs);
+
         let g2 = hub.bump_generation();
         assert!(g2 > g1);
         assert_eq!(hub.client_count(), 0);
+
+        // Sanitize TxLink receiver labels (strip control chars, cap to 128 chars)
+        let dirty = format!("Hi\r\n\x07{}", "x".repeat(200));
+        let clean = sanitize_lan_label(&dirty, "fallback");
+        assert!(!clean.chars().any(char::is_control));
+        assert_eq!(clean.chars().count(), 128);
     }
 
     #[test]
@@ -3074,14 +3340,17 @@ mod tests {
         let stream_gen = hub.configure(44_100, 2, 16);
         let server = DlnaHttpServer::start(Arc::clone(&hub), None).expect("start dlna http server");
 
-        // 1) HEAD probe (required by Sonos/WiiM/Denon/TVs)
+        // 1) HEAD probe (required by Sonos/WiiM/Denon/TVs) with valid capability token
         {
             let mut head_sock = TcpStream::connect(("127.0.0.1", server.port)).expect("connect HEAD");
             let _ = head_sock.set_read_timeout(Some(Duration::from_secs(2)));
             head_sock
                 .write_all(
-                    format!("HEAD /stream/{stream_gen}.wav HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                        .as_bytes(),
+                    format!(
+                        "HEAD /{}/stream/{stream_gen}.wav HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                        server.token
+                    )
+                    .as_bytes(),
                 )
                 .unwrap();
             let mut resp = Vec::new();
@@ -3097,8 +3366,11 @@ mod tests {
         let _ = get_sock.set_read_timeout(Some(Duration::from_secs(2)));
         get_sock
             .write_all(
-                format!("GET /stream/{stream_gen}.wav HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "GET /{}/stream/{stream_gen}.wav HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    server.token
+                )
+                .as_bytes(),
             )
             .unwrap();
 
@@ -3206,11 +3478,24 @@ mod tests {
         let hub = Arc::new(LiveAudioHub::new());
         let server = DlnaHttpServer::start(hub, Some(pt)).expect("start server");
 
-        // 1) Byte-range GET /file/1.flac -> 206 Partial Content
+        // 0) Unauthenticated path without capability token -> 403 Forbidden
+        let mut unauth = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        let _ = unauth.set_read_timeout(Some(Duration::from_secs(2)));
+        unauth
+            .write_all(b"GET /file/1.flac HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut uresp = Vec::new();
+        let _ = unauth.read_to_end(&mut uresp);
+        assert!(String::from_utf8_lossy(&uresp).contains("HTTP/1.1 403 Forbidden"));
+
+        // 1) Byte-range GET /<token>/file/1.flac -> 206 Partial Content
         let mut sock = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-        sock.write_all(b"GET /file/1.flac HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\n\r\n")
-            .unwrap();
+        let req1 = format!(
+            "GET /{}/file/1.flac HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\n\r\n",
+            server.token
+        );
+        sock.write_all(req1.as_bytes()).unwrap();
         let mut resp = Vec::new();
         let _ = sock.read_to_end(&mut resp);
         let text = String::from_utf8_lossy(&resp);
@@ -3219,12 +3504,14 @@ mod tests {
         assert!(text.contains("Content-Range: bytes 4-9/16"));
         assert!(text.ends_with("456789"));
 
-        // 2) Cover JPEG endpoint /cover/1.jpg -> 200 OK + exact JPEG bytes
+        // 2) Cover JPEG endpoint /<token>/cover/1.jpg -> 200 OK + exact JPEG bytes
         let mut csock = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         let _ = csock.set_read_timeout(Some(Duration::from_secs(2)));
-        csock
-            .write_all(b"GET /cover/1.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
+        let req2 = format!(
+            "GET /{}/cover/1.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            server.token
+        );
+        csock.write_all(req2.as_bytes()).unwrap();
         let mut cresp = Vec::new();
         let _ = csock.read_to_end(&mut cresp);
         let sep = cresp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -3235,6 +3522,45 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_audio);
         let _ = std::fs::remove_file(&tmp_cover);
+    }
+
+    #[test]
+    fn upnp_ssrf_origin_pinning_and_byte_chunked_decoder() {
+        let sender: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+        assert!(ssdp_location_matches_sender(
+            "http://192.168.1.42:1400/xml/device.xml",
+            sender
+        ));
+        assert!(!ssdp_location_matches_sender(
+            "http://127.0.0.1:7878/api/cmd",
+            sender
+        ));
+        assert!(!ssdp_location_matches_sender(
+            "http://192.168.1.99:1400/xml/device.xml",
+            sender
+        ));
+
+        // Same-origin controlURL enforcement
+        assert_eq!(
+            resolve_relative_url(
+                "http://192.168.1.42:1400/xml/device.xml",
+                "/MediaRenderer/AVTransport/Control"
+            )
+            .as_deref(),
+            Some("http://192.168.1.42:1400/MediaRenderer/AVTransport/Control")
+        );
+        assert!(
+            resolve_relative_url(
+                "http://192.168.1.42:1400/xml/device.xml",
+                "http://127.0.0.1:7878/api/cmd"
+            )
+            .is_none()
+        );
+
+        // Multi-byte UTF-8 character split across two HTTP chunks must never panic
+        let chunked = b"1\r\n\xC3\r\n1\r\n\xA9\r\n0\r\n\r\n";
+        let decoded = decode_chunked_bytes(chunked);
+        assert_eq!(std::str::from_utf8(&decoded).unwrap(), "é");
     }
 
     #[test]

@@ -62,7 +62,10 @@ impl Drop for ExclusiveDeviceGuard {
         #[cfg(target_os = "macos")]
         if let Some(dev_id) = self.device_id {
             if self.status.hog_acquired {
-                macos::set_hog_mode(dev_id, -1);
+                let pid = std::process::id() as i32;
+                if macos::get_hog_mode(dev_id) == Some(pid) {
+                    macos::set_hog_mode(dev_id, -1);
+                }
             }
             if let Some(orig) = self.prev_rate {
                 let _ = macos::set_nominal_sample_rate(dev_id, orig);
@@ -110,7 +113,8 @@ mod linux {
         if ok {
             guard.pipewire_rate_forced = true;
             guard.status.hw_rate_switched = true;
-            guard.status.hog_acquired = want_exclusive;
+            // PipeWire clock-rate lock is NOT exclusive DAC hogging
+            guard.status.hog_acquired = false;
             guard.status.active_hw_rate = Some(target_rate);
         }
         guard
@@ -156,8 +160,10 @@ pub mod wasapi {
         CoUninitialize, STGM_READ,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, SetEvent, WaitForSingleObject,
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
+    use windows::core::w;
 
     use crate::audio::{AudioEvent, VisualTap, volume_to_gain};
     use crate::dsp::{RealtimeDsp, SharedDspParams};
@@ -185,11 +191,89 @@ pub mod wasapi {
         }
     }
 
+    /// RAII wrapper for a Win32 auto-reset Event handle so handles can never leak on error or panic.
+    struct OwnedWinEvent(usize);
+
+    impl OwnedWinEvent {
+        fn create() -> Result<Self> {
+            let h = unsafe { CreateEventW(None, false, false, None)? };
+            Ok(Self(h.0 as usize))
+        }
+
+        #[inline]
+        fn raw(&self) -> HANDLE {
+            HANDLE(self.0 as *mut _)
+        }
+
+        #[inline]
+        fn signal(&self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = SetEvent(self.raw());
+                }
+            }
+        }
+    }
+
+    impl Drop for OwnedWinEvent {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.raw());
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct MmcssGuard(HANDLE);
+    impl Drop for MmcssGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = AvRevertMmThreadCharacteristics(self.0);
+                }
+            }
+        }
+    }
+
+    struct ActiveClientGuard<'a> {
+        client: &'a IAudioClient,
+        started: bool,
+    }
+    impl<'a> ActiveClientGuard<'a> {
+        fn start(&mut self) {
+            if !self.started && unsafe { self.client.Start() }.is_ok() {
+                self.started = true;
+            }
+        }
+        fn stop(&mut self) {
+            if self.started {
+                let _ = unsafe { self.client.Stop() };
+                self.started = false;
+            }
+        }
+    }
+    impl Drop for ActiveClientGuard<'_> {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
     pub struct WasapiExclusiveStream {
         playing: Arc<AtomicBool>,
         pending_cmd: Arc<AtomicU8>,
         stop_flag: Arc<AtomicBool>,
-        wake_event_raw: usize,
+        ctrl_event: Arc<OwnedWinEvent>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -197,18 +281,14 @@ pub mod wasapi {
         pub fn play(&self) -> Result<()> {
             self.playing.store(true, Ordering::Release);
             self.pending_cmd.store(CMD_PLAY, Ordering::Release);
-            unsafe {
-                let _ = SetEvent(HANDLE(self.wake_event_raw as *mut _));
-            }
+            self.ctrl_event.signal();
             Ok(())
         }
 
         pub fn pause(&self) -> Result<()> {
             self.playing.store(false, Ordering::Release);
             self.pending_cmd.store(CMD_PAUSE, Ordering::Release);
-            unsafe {
-                let _ = SetEvent(HANDLE(self.wake_event_raw as *mut _));
-            }
+            self.ctrl_event.signal();
             Ok(())
         }
     }
@@ -217,17 +297,9 @@ pub mod wasapi {
         fn drop(&mut self) {
             self.playing.store(false, Ordering::Release);
             self.stop_flag.store(true, Ordering::Release);
-            unsafe {
-                let _ = SetEvent(HANDLE(self.wake_event_raw as *mut _));
-            }
+            self.ctrl_event.signal();
             if let Some(j) = self.join.take() {
                 let _ = j.join();
-            }
-            if self.wake_event_raw != 0 {
-                unsafe {
-                    let _ = CloseHandle(HANDLE(self.wake_event_raw as *mut _));
-                }
-                self.wake_event_raw = 0;
             }
         }
     }
@@ -281,6 +353,11 @@ pub mod wasapi {
                 }
             }
         }
+        if !device_name.is_empty() {
+            return Err(anyhow!(
+                "Requested WASAPI Exclusive device '{device_name}' not found"
+            ));
+        }
         unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(Into::into) }
     }
 
@@ -300,6 +377,7 @@ pub mod wasapi {
         dsp_params: &Arc<SharedDspParams>,
         played_frames: &Arc<AtomicU64>,
         seek_generation: &Arc<AtomicU64>,
+        seek_acked_generation: &Arc<AtomicU64>,
         reopen_needed: &Arc<AtomicBool>,
         events: &Sender<AudioEvent>,
     ) -> Result<(WasapiExclusiveStream, HeapProd<f32>, u32, usize, String)> {
@@ -312,14 +390,19 @@ pub mod wasapi {
         let pending_cmd = Arc::new(AtomicU8::new(CMD_NONE));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        let wake_event = unsafe { CreateEventW(None, false, false, None)? };
-        let wake_raw = wake_event.0 as usize;
+        // Distinct Win32 events: `audio_event` is signaled EXCLUSIVELY by the WASAPI DMA engine
+        // (via SetEventHandle) while `ctrl_event` wakes the loop for play/pause/stop commands.
+        // Sharing one event causes `pause()` to wake the loop while DMA is full, failing GetBuffer.
+        let audio_event = Arc::new(OwnedWinEvent::create()?);
+        let ctrl_event = Arc::new(OwnedWinEvent::create()?);
 
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<String>>(1);
 
         let t_playing = Arc::clone(&playing);
         let t_cmd = Arc::clone(&pending_cmd);
         let t_stop = Arc::clone(&stop_flag);
+        let t_audio_ev = Arc::clone(&audio_event);
+        let t_ctrl_ev = Arc::clone(&ctrl_event);
         let volume = Arc::clone(volume);
         let rg_gain = Arc::clone(rg_gain);
         let linear_volume = Arc::clone(linear_volume);
@@ -329,6 +412,7 @@ pub mod wasapi {
         let dsp_params = Arc::clone(dsp_params);
         let played_frames = Arc::clone(played_frames);
         let seek_generation = Arc::clone(seek_generation);
+        let seek_acked_generation = Arc::clone(seek_acked_generation);
         let reopen_needed = Arc::clone(reopen_needed);
         let _events = events.clone();
 
@@ -337,7 +421,15 @@ pub mod wasapi {
             .spawn(move || {
                 unsafe {
                     let hr_com = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    let com_inited = hr_com.is_ok();
+                    let _com_guard = ComGuard(hr_com.is_ok());
+
+                    let mut mmcss_task_idx: u32 = 0;
+                    let _mmcss_guard = AvSetMmThreadCharacteristicsW(
+                        w!("Pro Audio"),
+                        &mut mmcss_task_idx,
+                    )
+                    .ok()
+                    .map(MmcssGuard);
 
                     let setup_res: Result<(IAudioClient, IAudioRenderClient, u32, WasapiSampleFormat)> = (|| {
                         let dev = find_mmdevice(&device_name)?;
@@ -381,8 +473,10 @@ pub mod wasapi {
                         if let Err(ref e) = init_hr
                             && e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
                         {
-                            // Retry with exact hardware-aligned buffer duration per MSDN WASAPI Exclusive spec
+                            // Retry with exact hardware-aligned buffer duration per MSDN WASAPI Exclusive spec:
+                            // MSDN mandates releasing the first IAudioClient before activating the replacement.
                             let aligned_frames = client.GetBufferSize()?;
+                            drop(client);
                             let aligned_hns = ((10_000_000.0 * aligned_frames as f64)
                                 / target_rate as f64
                                 + 0.5) as i64;
@@ -395,13 +489,13 @@ pub mod wasapi {
                                 &wfex.Format as *const WAVEFORMATEX,
                                 None,
                             )?;
-                            client2.SetEventHandle(HANDLE(wake_raw as *mut _))?;
+                            client2.SetEventHandle(t_audio_ev.raw())?;
                             let buf_frames = client2.GetBufferSize()?;
                             let render: IAudioRenderClient = client2.GetService()?;
                             return Ok((client2, render, buf_frames, fmt));
                         }
                         init_hr?;
-                        client.SetEventHandle(HANDLE(wake_raw as *mut _))?;
+                        client.SetEventHandle(t_audio_ev.raw())?;
                         let buf_frames = client.GetBufferSize()?;
                         let render: IAudioRenderClient = client.GetService()?;
                         Ok((client, render, buf_frames, fmt))
@@ -414,9 +508,6 @@ pub mod wasapi {
                         }
                         Err(e) => {
                             let _ = init_tx.send(Err(e));
-                            if com_inited {
-                                CoUninitialize();
-                            }
                             return;
                         }
                     };
@@ -436,6 +527,7 @@ pub mod wasapi {
 
                     let mut dsp = RealtimeDsp::new(target_rate, &dsp_params);
                     let mut seen_gen = seek_generation.load(Ordering::Acquire);
+                    seek_acked_generation.store(seen_gen, Ordering::Release);
                     let mut write_cursor = visual_tap.write_pos.load(Ordering::Relaxed);
                     let mut smoothed_gain = if direct_volume_lock.load(Ordering::Relaxed) {
                         1.0
@@ -448,32 +540,42 @@ pub mod wasapi {
                     let gain_alpha =
                         (1.0 - (-1.0_f32 / (target_rate.max(8_000) as f32 * 0.0045)).exp())
                             .clamp(0.0005, 0.05);
-                    let mut client_started = false;
+                    let mut active_client = ActiveClientGuard {
+                        client: &client,
+                        started: false,
+                    };
+                    let wait_handles = [t_ctrl_ev.raw(), t_audio_ev.raw()];
 
                     while !t_stop.load(Ordering::Acquire) {
+                        let generation = seek_generation.load(Ordering::Acquire);
+                        if generation != seen_gen {
+                            consumer.clear();
+                            dsp.reset_state();
+                            seen_gen = generation;
+                            seek_acked_generation.store(seen_gen, Ordering::Release);
+                        }
+
                         match t_cmd.swap(CMD_NONE, Ordering::AcqRel) {
-                            CMD_PLAY if !client_started => {
-                                if client.Start().is_ok() {
-                                    client_started = true;
-                                }
-                            }
-                            CMD_PAUSE if client_started => {
-                                let _ = client.Stop();
-                                client_started = false;
-                            }
+                            CMD_PLAY => active_client.start(),
+                            CMD_PAUSE => active_client.stop(),
                             _ => {}
                         }
 
                         if !t_playing.load(Ordering::Acquire) {
-                            let _ = WaitForSingleObject(HANDLE(wake_raw as *mut _), 25);
+                            let _ = WaitForSingleObject(t_ctrl_ev.raw(), 25);
                             continue;
                         }
 
-                        let wait = WaitForSingleObject(HANDLE(wake_raw as *mut _), 100);
+                        let wait = WaitForMultipleObjects(&wait_handles, false, 100);
                         if t_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if wait != WAIT_OBJECT_0 {
+                        if wait == WAIT_OBJECT_0 {
+                            // Control event fired (pause/play/stop): handle at top of loop without
+                            // calling GetBuffer while hardware DMA is still full.
+                            continue;
+                        }
+                        if wait.0 != WAIT_OBJECT_0.0 + 1 {
                             continue;
                         }
 
@@ -482,6 +584,7 @@ pub mod wasapi {
                             consumer.clear();
                             dsp.reset_state();
                             seen_gen = generation;
+                            seek_acked_generation.store(seen_gen, Ordering::Release);
                         }
 
                         let Ok(ptr_buf) = render.GetBuffer(buf_frames) else {
@@ -549,15 +652,16 @@ pub mod wasapi {
 
                             match fmt {
                                 WasapiSampleFormat::F32 => {
-                                    let dst = (ptr_buf as *mut f32).add(fi * 2);
-                                    *dst = out_l.clamp(-1.0, 1.0);
-                                    *dst.add(1) = out_r.clamp(-1.0, 1.0);
+                                    let dst = ptr_buf.add(fi * 8) as *mut f32;
+                                    ptr::write_unaligned(dst, out_l.clamp(-1.0, 1.0));
+                                    ptr::write_unaligned(dst.add(1), out_r.clamp(-1.0, 1.0));
                                 }
                                 WasapiSampleFormat::I32 => {
-                                    let dst = (ptr_buf as *mut i32).add(fi * 2);
-                                    *dst = (out_l.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
-                                    *dst.add(1) =
-                                        (out_r.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                                    let dst = ptr_buf.add(fi * 8) as *mut i32;
+                                    let lv = (out_l.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                                    let rv = (out_r.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                                    ptr::write_unaligned(dst, lv);
+                                    ptr::write_unaligned(dst.add(1), rv);
                                 }
                                 WasapiSampleFormat::I24Packed => {
                                     let dst = ptr_buf.add(fi * 6);
@@ -573,9 +677,11 @@ pub mod wasapi {
                                     *dst.add(5) = rb[2];
                                 }
                                 WasapiSampleFormat::I16 => {
-                                    let dst = (ptr_buf as *mut i16).add(fi * 2);
-                                    *dst = (out_l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                                    *dst.add(1) = (out_r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                    let dst = ptr_buf.add(fi * 4) as *mut i16;
+                                    let lv = (out_l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                    let rv = (out_r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                    ptr::write_unaligned(dst, lv);
+                                    ptr::write_unaligned(dst.add(1), rv);
                                 }
                             }
                         }
@@ -596,18 +702,20 @@ pub mod wasapi {
                             } else {
                                 0.0
                             };
-                            visual_tap.commit(write_cursor, rms_l, rms_r, peak_l, peak_r, corr);
+                            visual_tap.commit(
+                                write_cursor,
+                                rms_l,
+                                rms_r,
+                                peak_l.min(1.0),
+                                peak_r.min(1.0),
+                                corr,
+                            );
                         }
                     }
 
-                    if client_started {
-                        let _ = client.Stop();
-                    }
+                    drop(active_client);
                     drop(render);
                     drop(client);
-                    if com_inited {
-                        CoUninitialize();
-                    }
                 }
             })?;
 
@@ -617,7 +725,7 @@ pub mod wasapi {
                     playing,
                     pending_cmd,
                     stop_flag,
-                    wake_event_raw: wake_raw,
+                    ctrl_event,
                     join: Some(join),
                 },
                 producer,
@@ -627,21 +735,15 @@ pub mod wasapi {
             )),
             Ok(Err(e)) => {
                 stop_flag.store(true, Ordering::Release);
+                ctrl_event.signal();
                 let _ = join.join();
-                unsafe {
-                    let _ = CloseHandle(HANDLE(wake_raw as *mut _));
-                }
                 Err(e)
             }
             Err(_) => {
+                // Detach on timeout rather than blocking the audio engine indefinitely in a hung driver;
+                // Arc<OwnedWinEvent> keeps both handles alive safely until the worker thread exits.
                 stop_flag.store(true, Ordering::Release);
-                unsafe {
-                    let _ = SetEvent(HANDLE(wake_raw as *mut _));
-                }
-                let _ = join.join();
-                unsafe {
-                    let _ = CloseHandle(HANDLE(wake_raw as *mut _));
-                }
+                ctrl_event.signal();
                 Err(anyhow!("Timed out initializing WASAPI Exclusive Mode"))
             }
         }
@@ -749,7 +851,9 @@ mod macos {
 
         if want_exclusive {
             let pid = std::process::id() as i32;
-            if set_hog_mode(dev_id, pid) {
+            let owner = get_hog_mode(dev_id);
+            let can_claim = matches!(owner, None | Some(-1)) || owner == Some(pid);
+            if can_claim && set_hog_mode(dev_id, pid) && get_hog_mode(dev_id) == Some(pid) {
                 guard.status.hog_acquired = true;
             }
         }
@@ -761,6 +865,8 @@ mod macos {
             let want = target_rate as f64;
             if (cur_rate - want).abs() > 1.0 && device_supports_rate(dev_id, want) {
                 if set_nominal_sample_rate(dev_id, want) {
+                    // Record previous rate immediately so Drop always restores it even if PLL takes >120ms
+                    guard.prev_rate = Some(cur_rate);
                     // Allow USB/CoreAudio hardware PLL up to ~120ms to lock on the new clock
                     for _ in 0..8 {
                         if let Some(now) = get_nominal_sample_rate(dev_id)
@@ -768,7 +874,6 @@ mod macos {
                         {
                             guard.status.hw_rate_switched = true;
                             guard.status.active_hw_rate = Some(target_rate);
-                            guard.prev_rate = Some(cur_rate);
                             break;
                         }
                         thread::sleep(Duration::from_millis(15));
@@ -803,20 +908,26 @@ mod macos {
             return None;
         }
         let count = size as usize / std::mem::size_of::<AudioObjectID>();
+        if count == 0 {
+            return None;
+        }
         let mut devs = vec![0u32; count];
+        let mut io_size = (count * std::mem::size_of::<AudioObjectID>()) as u32;
         let st = unsafe {
             AudioObjectGetPropertyData(
                 K_AUDIO_OBJECT_SYSTEM_OBJECT,
                 &addr,
                 0,
                 ptr::null(),
-                &mut size,
+                &mut io_size,
                 devs.as_mut_ptr() as *mut c_void,
             )
         };
         if st != 0 {
             return None;
         }
+        let actual = (io_size as usize / std::mem::size_of::<AudioObjectID>()).min(devs.len());
+        devs.truncate(actual);
         for dev in devs {
             if let Some(name) = get_device_name(dev)
                 && name == wanted
@@ -902,6 +1013,9 @@ mod macos {
             return false;
         }
         let count = size as usize / std::mem::size_of::<AudioValueRange>();
+        if count == 0 {
+            return false;
+        }
         let mut ranges = vec![
             AudioValueRange {
                 m_minimum: 0.0,
@@ -909,19 +1023,22 @@ mod macos {
             };
             count
         ];
+        let mut io_size = (count * std::mem::size_of::<AudioValueRange>()) as u32;
         let st = unsafe {
             AudioObjectGetPropertyData(
                 dev_id,
                 &addr,
                 0,
                 ptr::null(),
-                &mut size,
+                &mut io_size,
                 ranges.as_mut_ptr() as *mut c_void,
             )
         };
         if st != 0 {
             return false;
         }
+        let actual = (io_size as usize / std::mem::size_of::<AudioValueRange>()).min(ranges.len());
+        ranges.truncate(actual);
         ranges
             .iter()
             .any(|r| target >= r.m_minimum - 1.0 && target <= r.m_maximum + 1.0)
@@ -944,6 +1061,27 @@ mod macos {
             )
         };
         st == 0
+    }
+
+    pub fn get_hog_mode(dev_id: AudioObjectID) -> Option<i32> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_HOG_MODE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut pid: i32 = -1;
+        let mut size = std::mem::size_of::<i32>() as u32;
+        let st = unsafe {
+            AudioObjectGetPropertyData(
+                dev_id,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+                &mut pid as *mut i32 as *mut c_void,
+            )
+        };
+        (st == 0).then_some(pid)
     }
 
     pub fn set_hog_mode(dev_id: AudioObjectID, pid: i32) -> bool {
