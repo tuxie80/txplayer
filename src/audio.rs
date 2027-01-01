@@ -3516,7 +3516,6 @@ fn try_play_dsd_dop(
 
     let mut origin_secs = spec.start_offset.max(0.0);
     let mut origin_frame = 0u64;
-    let mut written_frames = 0u64;
     let mut eof = false;
     let mut last_pos_emit = Instant::now();
     let mut dop_buf = Vec::with_capacity(4096);
@@ -3566,7 +3565,6 @@ fn try_play_dsd_dop(
                     seek_gen.fetch_add(1, Ordering::Release);
                     origin_secs = target;
                     origin_frame = played_frames.load(Ordering::Relaxed);
-                    written_frames = origin_frame;
                     eof = false;
                     let _ = events.send(AudioEvent::Position(target));
                 }
@@ -3625,12 +3623,11 @@ fn try_play_dsd_dop(
         if !eof && dop_prod.vacant_len() >= 4096 {
             match reader.read_dop_frames(2048, &mut dop_buf, &mut vis_buf) {
                 Ok(0) => eof = true,
-                Ok(n) => {
+                Ok(_) => {
                     for (&dw, &vw) in dop_buf.iter().zip(vis_buf.iter()) {
                         let _ = dop_prod.try_push(dw);
                         let _ = vis_prod.try_push(vw);
                     }
-                    written_frames += n as u64;
                 }
                 Err(_) => eof = true,
             }

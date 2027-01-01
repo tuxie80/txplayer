@@ -9098,7 +9098,7 @@ impl TxPlayerApp {
                     cnt += 1;
                 }
             }
-            (cnt > 0).then(|| sum / cnt as f32)
+            (cnt > 0).then_some(sum / cnt as f32)
         };
         let existing_note = self
             .store
