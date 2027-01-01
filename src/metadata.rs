@@ -1,6 +1,4 @@
-use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -722,6 +720,9 @@ fn read_tags(tags: &[symphonia::core::meta::Tag], output: &mut Tags) {
                     "CATALOGNUMBER" | "CATALOG" if output.catalog_number.is_none() => {
                         output.catalog_number = Some(value);
                     }
+                    "YEAR" | "DATE" if output.year.is_none() => {
+                        output.year = Some(value);
+                    }
                     "COMMENT" | "DESCRIPTION" if output.comment.is_none() => {
                         output.comment = Some(value);
                     }
@@ -798,9 +799,7 @@ fn save_cover(directory: &Path, _id: u64, data: &[u8], media_type: &str) -> Resu
     };
     // Deduplicate embedded album artwork by content hash so an album of 20 tracks
     // writes 1 shared thumbnail file instead of 20 identical copies.
-    let mut hasher = DefaultHasher::new();
-    data.hash(&mut hasher);
-    let content_hash = hasher.finish();
+    let content_hash = stable_hash_u64(data);
     let path = directory.join(format!("art_{content_hash:016x}.{extension}"));
     if !path.exists() {
         crate::platform::atomic_write_bytes(&path, data)?;
@@ -808,19 +807,55 @@ fn save_cover(directory: &Path, _id: u64, data: &[u8], media_type: &str) -> Resu
     Ok(path)
 }
 
+/// Deterministic, cross-compiler & cross-platform 64-bit FNV-1a hash with MurmurHash3 fmix64
+/// final avalanche mix. Unlike `std::collections::hash_map::DefaultHasher`, output is guaranteed
+/// stable forever across Rust versions, CPU architectures, and operating systems.
+pub fn stable_hash_u64(data: &[u8]) -> u64 {
+    let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        x ^= u64::from(b);
+        x = x.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    x
+}
+
+/// Normalizes a filesystem path into a canonical lookup key for stable IDs and library matching.
+/// On Windows, normalizes `/` to `\` and lowercases; on macOS, lowercases; on Linux and other
+/// case-sensitive filesystems, preserves exact path casing.
+pub(crate) fn normalized_path_key(path: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        path.to_string_lossy().replace('/', "\\").to_lowercase()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 pub fn track_id(path: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
-    hasher.finish()
+    let key = normalized_path_key(path);
+    stable_hash_u64(key.as_bytes())
 }
 
 pub fn cue_track_id(audio_path: &Path, track_number: u32, start_secs: f64) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    audio_path.to_string_lossy().hash(&mut hasher);
-    "cue".hash(&mut hasher);
-    track_number.hash(&mut hasher);
-    (start_secs * 100.0).round().to_bits().hash(&mut hasher);
-    hasher.finish()
+    let key = normalized_path_key(audio_path);
+    let start_centis = (start_secs * 100.0).round().to_bits();
+    let mut buf = Vec::with_capacity(key.len() + 17);
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(b"\0cue\0");
+    buf.extend_from_slice(&track_number.to_le_bytes());
+    buf.extend_from_slice(&start_centis.to_le_bytes());
+    stable_hash_u64(&buf)
 }
 
 pub fn format_sample_rate(rate: u32) -> String {
@@ -980,5 +1015,49 @@ mod tests {
         read_tags(&bad, &mut tags);
         assert!(tags.rg_track_gain_db.is_none());
         assert!(tags.rg_track_peak.is_none());
+    }
+
+    #[test]
+    fn stable_hash_and_track_id_are_deterministic() {
+        assert_eq!(stable_hash_u64(b""), 0xefd0_1f60_ba99_2926);
+        assert_eq!(stable_hash_u64(b"txplayer"), 0xc2e1_8f5b_d38d_d340);
+        assert_eq!(stable_hash_u64(b"hello"), 0xe9c5_62c0_fdb2_3244);
+
+        let p = Path::new("/music/Beethoven/01_Sonata.flac");
+        assert_eq!(track_id(p), track_id(p));
+        assert_eq!(
+            cue_track_id(p, 2, 123.45),
+            cue_track_id(p, 2, 123.45)
+        );
+        assert_ne!(
+            cue_track_id(p, 1, 0.0),
+            cue_track_id(p, 2, 123.45)
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                track_id(Path::new(r"C:\Music\Chopin\Nocturne.FLAC")),
+                track_id(Path::new("c:/music/chopin/nocturne.flac"))
+            );
+            assert_eq!(
+                cue_track_id(Path::new(r"D:\Rips\Album.FLAC"), 3, 210.5),
+                cue_track_id(Path::new("d:/rips/album.flac"), 3, 210.5)
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                track_id(Path::new("/Users/Audio/Chopin.FLAC")),
+                track_id(Path::new("/users/audio/chopin.flac"))
+            );
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            assert_ne!(
+                track_id(Path::new("/music/Chopin.FLAC")),
+                track_id(Path::new("/music/chopin.flac"))
+            );
+        }
     }
 }

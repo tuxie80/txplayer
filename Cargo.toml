@@ -14,7 +14,9 @@ dirs = "6.0"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "system_fonts", "x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+lofty = "0.22"
 native-tls = "0.2"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rand = "0.8"
 raw-window-handle = "0.6"
 ringbuf = "0.4.8"

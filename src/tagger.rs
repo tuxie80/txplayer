@@ -8,6 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use lofty::config::WriteOptions;
+use lofty::error::{ErrorKind as LoftyErrorKind, LoftyError};
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey, Tag};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1210,39 +1215,148 @@ fn build_ffmpeg_metadata_args(track: &Track, clear_empty_optionals: bool) -> Vec
     args
 }
 
-/// Losslessly writes metadata tags directly into the audio file via ffmpeg `-c copy` stream remux,
-/// refusing virtual CUE tracks and read-only/unremuxable container formats so monolithic album
-/// images and embedded CUESHEET blocks are never corrupted.
-pub fn write_tags_to_file(track: &Track, clear_empty_optionals: bool) -> Result<()> {
-    if track.cue_start.is_some() || track.cue_end.is_some() {
-        return Err(anyhow!(
-            "Cannot write file tags directly into a CUE/SACD virtual track; edit library metadata or the .cue sheet instead"
-        ));
+fn set_or_clear_text(tag: &mut Tag, key: ItemKey, value: &Option<String>, clear_empty: bool) {
+    if let Some(v) = value {
+        tag.insert_text(key, v.clone());
+    } else if clear_empty {
+        tag.remove_key(&key);
     }
-    let ext_lower = track
-        .path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(
-        ext_lower.as_str(),
-        "bin" | "iso" | "dsf" | "dff" | "ape" | ""
-    ) {
-        return Err(anyhow!(
-            "Direct file tag writing is not supported for .{ext_lower} containers (changes saved in library only)"
-        ));
+}
+
+fn apply_track_to_lofty_tag(tag: &mut Tag, track: &Track, clear_empty_optionals: bool) {
+    tag.set_title(track.title.clone());
+    tag.set_artist(track.artist.clone());
+    tag.set_album(track.album.clone());
+
+    if let Some(year_str) = &track.year {
+        let trimmed = year_str.trim();
+        if let Ok(year) = trimmed.parse::<u32>() {
+            tag.remove_year();
+            tag.set_year(year);
+        } else if !trimmed.is_empty() {
+            tag.remove_year();
+            if !tag.insert_text(ItemKey::RecordingDate, trimmed.to_string())
+                && let Some(year) = trimmed.get(..4).and_then(|s| s.parse::<u32>().ok())
+            {
+                tag.set_year(year);
+            }
+        } else if clear_empty_optionals {
+            tag.remove_year();
+        }
+    } else if clear_empty_optionals {
+        tag.remove_year();
     }
-    let ffmpeg = find_ffmpeg().ok_or_else(|| anyhow!("ffmpeg not found on system"))?;
+
+    if let Some(genre) = &track.genre {
+        tag.set_genre(genre.clone());
+    } else if clear_empty_optionals {
+        tag.remove_genre();
+    }
+
+    if let Some(num) = track.track_number {
+        tag.set_track(num);
+    } else if clear_empty_optionals {
+        tag.remove_track();
+    }
+
+    if let Some(disc) = track.disc_number {
+        tag.set_disk(disc);
+    } else if clear_empty_optionals {
+        tag.remove_disk();
+    }
+
+    if let Some(comment) = &track.comment {
+        tag.set_comment(comment.clone());
+    } else if clear_empty_optionals {
+        tag.remove_comment();
+    }
+
+    set_or_clear_text(
+        tag,
+        ItemKey::AlbumArtist,
+        &track.album_artist,
+        clear_empty_optionals,
+    );
+    set_or_clear_text(
+        tag,
+        ItemKey::Composer,
+        &track.composer,
+        clear_empty_optionals,
+    );
+    set_or_clear_text(
+        tag,
+        ItemKey::Conductor,
+        &track.conductor,
+        clear_empty_optionals,
+    );
+    set_or_clear_text(
+        tag,
+        ItemKey::CatalogNumber,
+        &track.catalog_number,
+        clear_empty_optionals,
+    );
+    // Orchestra maps to PERFORMER in Vorbis/APE, which metadata.rs reads back into `orchestra`.
+    set_or_clear_text(
+        tag,
+        ItemKey::Performer,
+        &track.orchestra,
+        clear_empty_optionals,
+    );
+
+    // ContentGroup maps to TIT1 (ID3v2), GROUPING (Vorbis), ©grp (MP4), Grouping (APE),
+    // which Symphonia reads directly into StandardTagKey::ContentGroup -> `track.work`.
+    if let Some(work) = &track.work {
+        tag.insert_text(ItemKey::ContentGroup, work.clone());
+    } else if clear_empty_optionals {
+        tag.remove_key(&ItemKey::ContentGroup);
+        tag.remove_key(&ItemKey::Work);
+    }
+
+    // Publisher maps to TPUB (ID3v2) and PUBLISHER (Vorbis), while MP4/APE map ItemKey::Label.
+    if let Some(label) = &track.label {
+        tag.remove_key(&ItemKey::Publisher);
+        tag.remove_key(&ItemKey::Label);
+        if !tag.insert_text(ItemKey::Publisher, label.clone()) {
+            tag.insert_text(ItemKey::Label, label.clone());
+        }
+    } else if clear_empty_optionals {
+        tag.remove_key(&ItemKey::Publisher);
+        tag.remove_key(&ItemKey::Label);
+    }
+}
+
+fn write_tags_with_lofty(
+    tmp_path: &Path,
+    track: &Track,
+    clear_empty_optionals: bool,
+) -> std::result::Result<(), LoftyError> {
+    let mut tagged_file = Probe::open(tmp_path)?.guess_file_type()?.read()?;
+    let tag = if tagged_file.primary_tag().is_some() {
+        tagged_file.primary_tag_mut()
+    } else if tagged_file.first_tag().is_some() {
+        tagged_file.first_tag_mut()
+    } else {
+        let tag_type = tagged_file.primary_tag_type();
+        tagged_file.insert_tag(Tag::new(tag_type));
+        tagged_file.primary_tag_mut()
+    }
+    .ok_or_else(|| LoftyError::new(LoftyErrorKind::UnsupportedTag))?;
+
+    apply_track_to_lofty_tag(tag, track, clear_empty_optionals);
+    tagged_file.save_to_path(tmp_path, WriteOptions::default())?;
+    Ok(())
+}
+
+fn write_tags_with_ffmpeg(
+    ffmpeg: PathBuf,
+    track: &Track,
+    clear_empty_optionals: bool,
+) -> Result<()> {
     let ext = track
         .path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("flac");
-    let _parent = track
-        .path
-        .parent()
-        .ok_or_else(|| anyhow!("Track has no parent directory"))?;
     let tmp_path = crate::platform::unique_temp_path_beside(&track.path, &format!("tag_tmp.{ext}"));
     let abs_input = std::fs::canonicalize(&track.path).unwrap_or_else(|_| track.path.clone());
 
@@ -1267,15 +1381,95 @@ pub fn write_tags_to_file(track: &Track, clear_empty_optionals: bool) -> Result<
         let _ = std::fs::remove_file(&tmp_path);
         return Err(anyhow!("ffmpeg produced an empty file"));
     }
-    // Flush written tag temp file to storage before atomic replace so power loss cannot produce 0-byte audio.
-    if let Ok(f) = std::fs::File::open(&tmp_path) {
-        let _ = f.sync_all();
+    if let Err(err) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)
+        .and_then(|f| f.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).context("Flushing ffmpeg tagged temp file");
     }
     if let Err(err) = crate::platform::atomic_replace_file(&tmp_path, &track.path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).context("Replacing original file with tagged file");
     }
     Ok(())
+}
+
+/// Losslessly writes metadata tags directly into the audio file using pure-Rust `lofty`
+/// with a crash-safe copy → edit → fsync → atomic replace workflow (falling back to atomic
+/// `ffmpeg -c copy` only for container formats unsupported by `lofty`).
+/// Refuses virtual CUE tracks and raw/untaggable container formats so monolithic album
+/// images and embedded CUESHEET blocks are never corrupted.
+pub fn write_tags_to_file(track: &Track, clear_empty_optionals: bool) -> Result<()> {
+    if track.cue_start.is_some() || track.cue_end.is_some() {
+        return Err(anyhow!(
+            "Cannot write file tags directly into a CUE/SACD virtual track; edit library metadata or the .cue sheet instead"
+        ));
+    }
+    let ext_lower = track
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext_lower.as_str(), "bin" | "iso" | "dsf" | "dff" | "") {
+        return Err(anyhow!(
+            "Direct file tag writing is not supported for .{ext_lower} containers (changes saved in library only)"
+        ));
+    }
+    let ext = track
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("flac");
+    let _parent = track
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Track has no parent directory"))?;
+    let tmp_path = crate::platform::unique_temp_path_beside(&track.path, &format!("tag_tmp.{ext}"));
+
+    if let Err(err) = std::fs::copy(&track.path, &tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Copying {} to temp file", track.path.display()));
+    }
+
+    match write_tags_with_lofty(&tmp_path, track, clear_empty_optionals) {
+        Ok(()) => {
+            if let Err(err) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_path)
+                .and_then(|f| f.sync_all())
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err).context("Flushing tagged temp file");
+            }
+            if let Err(err) = crate::platform::atomic_replace_file(&tmp_path, &track.path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err).context("Replacing original file with tagged file");
+            }
+            Ok(())
+        }
+        Err(lofty_err)
+            if matches!(
+                lofty_err.kind(),
+                LoftyErrorKind::UnknownFormat | LoftyErrorKind::UnsupportedTag
+            ) =>
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Some(ffmpeg) = find_ffmpeg() {
+                write_tags_with_ffmpeg(ffmpeg, track, clear_empty_optionals)
+            } else {
+                Err(anyhow!(
+                    "Unsupported tag format for lofty ({lofty_err}) and ffmpeg not found"
+                ))
+            }
+        }
+        Err(lofty_err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(anyhow!("Failed to write tags with lofty: {lofty_err}"))
+        }
+    }
 }
 
 pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
@@ -1735,5 +1929,120 @@ mod tests {
             escape_lucene("Sonata: Op.27 (Live) + A/B - [C] & {D} | !^\"~*?\\"),
             r#"Sonata\: Op.27 \(Live\) \+ A\/B \- \[C\] \& \{D\} \| \!\^\"\~\*\?\\"#
         );
+    }
+
+    #[test]
+    fn write_tags_to_file_roundtrips_wav_losslessly_via_lofty() {
+        let dir = std::env::temp_dir().join(format!(
+            "txplayer_lofty_wav_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wav_path = dir.join("nocturne.wav");
+        let num_frames: u32 = 441; // 10 ms of 44.1 kHz 16-bit stereo PCM
+        let data_bytes = num_frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // Stereo
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes()); // Block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // 16-bit
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(wav.len() + data_bytes as usize, 0);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let mut track = Track {
+            id: 42,
+            path: wav_path.clone(),
+            title: "Nocturne in E-flat major, Op. 9 No. 2".into(),
+            artist: "Arthur Rubinstein".into(),
+            album: "Chopin: The Nocturnes".into(),
+            album_artist: Some("Arthur Rubinstein".into()),
+            track_number: Some(2),
+            disc_number: Some(1),
+            year: Some("1965".into()),
+            genre: Some("Classical".into()),
+            duration: Some(0.01),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            codec: "PCM".into(),
+            nominal_bitrate: Some(1411),
+            cover_path: None,
+            cue_start: None,
+            cue_end: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            lyrics: None,
+            composer: Some("Frédéric Chopin".into()),
+            conductor: Some("N/A".into()),
+            orchestra: None,
+            work: Some("Op. 9".into()),
+            label: Some("RCA Victor Red Seal".into()),
+            catalog_number: Some("LSC-7050".into()),
+            comment: Some("Pure-Rust lofty round-trip".into()),
+            custom_tags: Vec::new(),
+            dr_score: None,
+            integrated_lufs: None,
+            true_peak_dbtp: None,
+            effective_bandwidth_hz: None,
+            authenticity: None,
+            play_count: 0,
+            last_played_at: None,
+            rating: 0,
+            added_at: 0,
+        };
+
+        write_tags_to_file(&track, true).expect("native lofty WAV tag write should succeed");
+
+        let reread = Probe::open(&wav_path).unwrap().read().unwrap();
+        let tag = reread
+            .primary_tag()
+            .expect("WAV file should contain a primary tag after lofty write");
+        assert_eq!(
+            tag.title().as_deref(),
+            Some("Nocturne in E-flat major, Op. 9 No. 2")
+        );
+        assert_eq!(tag.artist().as_deref(), Some("Arthur Rubinstein"));
+        assert_eq!(tag.album().as_deref(), Some("Chopin: The Nocturnes"));
+        assert_eq!(tag.track(), Some(2));
+        assert_eq!(tag.disk(), Some(1));
+        assert_eq!(tag.year(), Some(1965));
+        assert_eq!(tag.genre().as_deref(), Some("Classical"));
+        assert_eq!(tag.comment().as_deref(), Some("Pure-Rust lofty round-trip"));
+        assert_eq!(
+            tag.get_string(&ItemKey::AlbumArtist),
+            Some("Arthur Rubinstein")
+        );
+        assert_eq!(tag.get_string(&ItemKey::Composer), Some("Frédéric Chopin"));
+        assert_eq!(tag.get_string(&ItemKey::ContentGroup), Some("Op. 9"));
+        assert_eq!(
+            tag.get_string(&ItemKey::Label)
+                .or_else(|| tag.get_string(&ItemKey::Publisher)),
+            Some("RCA Victor Red Seal")
+        );
+        assert_eq!(tag.get_string(&ItemKey::CatalogNumber), Some("LSC-7050"));
+
+        // Verify clearing emptied optional fields removes them cleanly on a subsequent write
+        track.genre = None;
+        track.comment = None;
+        write_tags_to_file(&track, true).expect("second lofty write should clear optional tags");
+        let reread2 = Probe::open(&wav_path).unwrap().read().unwrap();
+        let tag2 = reread2.primary_tag().expect("primary tag after clear");
+        assert!(tag2.genre().is_none());
+        assert!(tag2.comment().is_none());
+        assert_eq!(tag2.year(), Some(1965));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

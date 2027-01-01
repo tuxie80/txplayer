@@ -3959,6 +3959,290 @@ pub(crate) fn volume_to_gain(volume: f32, linear: bool) -> f32 {
     }
 }
 
+/// Shared real-time audio callback processor encapsulating DSP sync, seek flush ack,
+/// smoothed gain/volume ramping, visual tap metering, and played-frame accounting.
+/// Used by both `cpal` (`audio.rs::build_stream`) and Windows WASAPI Exclusive
+/// (`exclusive.rs::wasapi::open_wasapi_exclusive_stream`) so both output paths stay identical.
+pub(crate) struct AudioCallbackProcessor {
+    dsp: RealtimeDsp,
+    dsp_params: Arc<SharedDspParams>,
+    volume: Arc<AtomicU32>,
+    rg_gain: Arc<AtomicU32>,
+    linear_volume: Arc<AtomicBool>,
+    bit_perfect: Arc<AtomicBool>,
+    direct_volume_lock: Arc<AtomicBool>,
+    visual_tap: Arc<VisualTap>,
+    played_frames: Arc<AtomicU64>,
+    seek_generation: Arc<AtomicU64>,
+    seek_acked_generation: Arc<AtomicU64>,
+    seen_gen: u64,
+    write_cursor: usize,
+    smoothed_gain: f32,
+    gain_alpha: f32,
+}
+
+impl AudioCallbackProcessor {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        sample_rate: u32,
+        volume: Arc<AtomicU32>,
+        rg_gain: Arc<AtomicU32>,
+        linear_volume: Arc<AtomicBool>,
+        bit_perfect: Arc<AtomicBool>,
+        direct_volume_lock: Arc<AtomicBool>,
+        visual_tap: Arc<VisualTap>,
+        dsp_params: Arc<SharedDspParams>,
+        played_frames: Arc<AtomicU64>,
+        seek_generation: Arc<AtomicU64>,
+        seek_acked_generation: Arc<AtomicU64>,
+    ) -> Self {
+        let dsp = RealtimeDsp::new(sample_rate, &dsp_params);
+        let seen_gen = seek_generation.load(Ordering::Acquire);
+        seek_acked_generation.store(seen_gen, Ordering::Release);
+        let write_cursor = visual_tap.write_pos.load(Ordering::Relaxed);
+        let smoothed_gain = if direct_volume_lock.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            volume_to_gain(
+                f32::from_bits(volume.load(Ordering::Relaxed)),
+                linear_volume.load(Ordering::Relaxed),
+            )
+        };
+        // Sample-rate-independent ~4.5 ms volume ramp constant (identical feel from 44.1 kHz to 192 kHz)
+        let gain_alpha = (1.0 - (-1.0_f32 / (sample_rate.max(8_000) as f32 * 0.0045)).exp())
+            .clamp(0.0005, 0.05);
+        Self {
+            dsp,
+            dsp_params,
+            volume,
+            rg_gain,
+            linear_volume,
+            bit_perfect,
+            direct_volume_lock,
+            visual_tap,
+            played_frames,
+            seek_generation,
+            seek_acked_generation,
+            seen_gen,
+            write_cursor,
+            smoothed_gain,
+            gain_alpha,
+        }
+    }
+
+    pub(crate) fn check_seek_flush(&mut self, consumer: &mut HeapCons<f32>) {
+        let generation = self.seek_generation.load(Ordering::Acquire);
+        if generation != self.seen_gen {
+            consumer.clear();
+            self.dsp.reset_state();
+            self.seen_gen = generation;
+            self.seek_acked_generation
+                .store(generation, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn begin_block(&mut self) -> (bool, bool, f32) {
+        self.dsp.sync(&self.dsp_params);
+        let bp = self.bit_perfect.load(Ordering::Relaxed);
+        let vol_lock = self.direct_volume_lock.load(Ordering::Relaxed);
+        let rg = if bp {
+            1.0
+        } else {
+            f32::from_bits(self.rg_gain.load(Ordering::Relaxed)).clamp(0.1, 4.0)
+        };
+        let target_gain = if vol_lock {
+            rg
+        } else {
+            volume_to_gain(
+                f32::from_bits(self.volume.load(Ordering::Relaxed)),
+                self.linear_volume.load(Ordering::Relaxed),
+            ) * rg
+        };
+        (bp, vol_lock, target_gain)
+    }
+
+    #[inline(always)]
+    fn step_gain(&mut self, target_gain: f32, vol_lock: bool, bp: bool) -> f32 {
+        self.smoothed_gain += (target_gain - self.smoothed_gain) * self.gain_alpha;
+        if vol_lock && bp && (self.smoothed_gain - 1.0).abs() < 1e-5 {
+            1.0
+        } else {
+            self.smoothed_gain
+        }
+    }
+
+    #[inline]
+    fn commit_block(
+        &self,
+        frame_count: usize,
+        sum_sq_l: f32,
+        sum_sq_r: f32,
+        sum_lr: f32,
+        peak_l: f32,
+        peak_r: f32,
+    ) {
+        if frame_count > 0 {
+            // Single batched atomic update per callback buffer (eliminates up to 192k atomic RMW/sec)
+            self.played_frames
+                .fetch_add(frame_count as u64, Ordering::Relaxed);
+            let n = frame_count as f32;
+            let rms_l = (sum_sq_l / n).sqrt().min(1.0);
+            let rms_r = (sum_sq_r / n).sqrt().min(1.0);
+            let denom = (sum_sq_l * sum_sq_r).sqrt();
+            let corr = if denom > 1e-7 {
+                (sum_lr / denom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            self.visual_tap.commit(
+                self.write_cursor,
+                rms_l,
+                rms_r,
+                peak_l.min(1.0),
+                peak_r.min(1.0),
+                corr,
+            );
+        } else {
+            self.visual_tap
+                .commit(self.write_cursor, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+    }
+
+    pub(crate) fn process_stereo_frames(
+        &mut self,
+        consumer: &mut HeapCons<f32>,
+        frames: usize,
+        mut write_frame: impl FnMut(usize, f32, f32),
+    ) {
+        let (bp, vol_lock, target_gain) = self.begin_block();
+        let vis_scale = if target_gain <= 0.0001 { 0.12 } else { 1.0 };
+        let mut sum_sq_l = 0.0_f32;
+        let mut sum_sq_r = 0.0_f32;
+        let mut sum_lr = 0.0_f32;
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        let mut frame_count = 0_usize;
+
+        for fi in 0..frames {
+            let effective_gain = self.step_gain(target_gain, vol_lock, bp);
+            let (out_l, out_r) = if consumer.occupied_len() >= 2 {
+                let raw_l = consumer.try_pop().unwrap_or(0.0);
+                let raw_r = consumer.try_pop().unwrap_or(0.0);
+                let (proc_l, proc_r) = if bp {
+                    (raw_l, raw_r)
+                } else {
+                    self.dsp.process_stereo(raw_l, raw_r)
+                };
+                // Tap full-resolution pre-fader musical signal (muted gently only if muted)
+                let vl = proc_l * vis_scale;
+                let vr = proc_r * vis_scale;
+                self.visual_tap
+                    .push_callback_frame(&mut self.write_cursor, vl, vr);
+                sum_sq_l += vl * vl;
+                sum_sq_r += vr * vr;
+                sum_lr += vl * vr;
+                peak_l = peak_l.max(vl.abs());
+                peak_r = peak_r.max(vr.abs());
+                frame_count += 1;
+                (proc_l * effective_gain, proc_r * effective_gain)
+            } else {
+                self.visual_tap
+                    .push_callback_frame(&mut self.write_cursor, 0.0, 0.0);
+                (0.0, 0.0)
+            };
+            write_frame(fi, out_l, out_r);
+        }
+
+        self.commit_block(frame_count, sum_sq_l, sum_sq_r, sum_lr, peak_l, peak_r);
+    }
+
+    fn process_interleaved_frames<T: CpalSample>(
+        &mut self,
+        consumer: &mut HeapCons<f32>,
+        data: &mut [T],
+        channels: usize,
+    ) {
+        if channels == 2 {
+            let frames = data.len() / 2;
+            self.process_stereo_frames(consumer, frames, |fi, out_l, out_r| {
+                data[fi * 2] = T::from_float(out_l);
+                data[fi * 2 + 1] = T::from_float(out_r);
+            });
+            return;
+        }
+
+        let (bp, vol_lock, target_gain) = self.begin_block();
+        let vis_scale = if target_gain <= 0.0001 { 0.12 } else { 1.0 };
+        let mut sum_sq_l = 0.0_f32;
+        let mut sum_sq_r = 0.0_f32;
+        let mut sum_lr = 0.0_f32;
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        let mut frame_count = 0_usize;
+
+        for frame in data.chunks_mut(channels) {
+            let effective_gain = self.step_gain(target_gain, vol_lock, bp);
+            if consumer.occupied_len() >= channels {
+                let mut raw_l = 0.0_f32;
+                let mut raw_r = 0.0_f32;
+                let mut extras = [0.0_f32; 6];
+                for ch_idx in 0..channels {
+                    let s = consumer.try_pop().unwrap_or(0.0);
+                    if ch_idx == 0 {
+                        raw_l = s;
+                    } else if ch_idx == 1 {
+                        raw_r = s;
+                    } else if ch_idx - 2 < extras.len() {
+                        extras[ch_idx - 2] = s;
+                    }
+                }
+                if channels == 1 {
+                    raw_r = raw_l;
+                }
+                // Bypass stereo-only DSP on discrete >2-channel output to avoid
+                // phase/latency skew between FL/FR and C/LFE/Ls/Rs.
+                let (proc_l, proc_r) = if bp || channels > 2 {
+                    (raw_l, raw_r)
+                } else {
+                    self.dsp.process_stereo(raw_l, raw_r)
+                };
+                for (ch_idx, sample) in frame.iter_mut().enumerate() {
+                    let out = if ch_idx == 0 {
+                        proc_l
+                    } else if ch_idx == 1 {
+                        proc_r
+                    } else if ch_idx - 2 < extras.len() {
+                        extras[ch_idx - 2]
+                    } else {
+                        0.0
+                    };
+                    *sample = T::from_float(out * effective_gain);
+                }
+                // Tap full-resolution pre-fader musical signal (muted gently only if muted)
+                let left = proc_l * vis_scale;
+                let right = proc_r * vis_scale;
+                self.visual_tap
+                    .push_callback_frame(&mut self.write_cursor, left, right);
+                sum_sq_l += left * left;
+                sum_sq_r += right * right;
+                sum_lr += left * right;
+                peak_l = peak_l.max(left.abs());
+                peak_r = peak_r.max(right.abs());
+                frame_count += 1;
+            } else {
+                for sample in frame.iter_mut() {
+                    *sample = T::from_float(0.0);
+                }
+                self.visual_tap
+                    .push_callback_frame(&mut self.write_cursor, 0.0, 0.0);
+            }
+        }
+
+        self.commit_block(frame_count, sum_sq_l, sum_sq_r, sum_lr, peak_l, peak_r);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_stream<T: CpalSample>(
     device: &Device,
@@ -3979,156 +4263,32 @@ fn build_stream<T: CpalSample>(
     events: &Sender<AudioEvent>,
 ) -> Result<Stream> {
     let channels = config.channels as usize;
-    let volume = Arc::clone(volume);
-    let rg_gain = Arc::clone(rg_gain);
-    let linear_volume = Arc::clone(linear_volume);
-    let bit_perfect = Arc::clone(bit_perfect);
-    let direct_volume_lock = Arc::clone(direct_volume_lock);
-    let visual_tap = Arc::clone(visual_tap);
-    let dsp_params = Arc::clone(dsp_params);
-    let played_frames = Arc::clone(played_frames);
-    let seek_generation = Arc::clone(seek_generation);
-    let seek_acked_generation = Arc::clone(seek_acked_generation);
     let stream_paused = Arc::clone(stream_paused);
     let reopen_flag = Arc::clone(reopen_needed);
-    let mut callback_generation = 0;
-    let mut smoothed_gain = if direct_volume_lock.load(Ordering::Relaxed) {
-        1.0
-    } else {
-        volume_to_gain(
-            f32::from_bits(volume.load(Ordering::Relaxed)),
-            linear_volume.load(Ordering::Relaxed),
-        )
-    };
-    // Sample-rate-independent ~4.5 ms volume ramp constant (identical feel from 44.1 kHz to 192 kHz)
-    let gain_alpha = (1.0 - (-1.0_f32 / (config.sample_rate.max(8_000) as f32 * 0.0045)).exp())
-        .clamp(0.0005, 0.05);
-    let mut dsp = RealtimeDsp::new(config.sample_rate, &dsp_params);
-    let mut write_cursor = visual_tap.write_pos.load(Ordering::Relaxed);
+    let mut processor = AudioCallbackProcessor::new(
+        config.sample_rate,
+        Arc::clone(volume),
+        Arc::clone(rg_gain),
+        Arc::clone(linear_volume),
+        Arc::clone(bit_perfect),
+        Arc::clone(direct_volume_lock),
+        Arc::clone(visual_tap),
+        Arc::clone(dsp_params),
+        Arc::clone(played_frames),
+        Arc::clone(seek_generation),
+        Arc::clone(seek_acked_generation),
+    );
     let error_events = events.clone();
 
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _| {
-            let generation = seek_generation.load(Ordering::Acquire);
-            if generation != callback_generation {
-                consumer.clear();
-                dsp.reset_state();
-                callback_generation = generation;
-                seek_acked_generation.store(generation, Ordering::Release);
-            }
+            processor.check_seek_flush(&mut consumer);
             if stream_paused.load(Ordering::Acquire) {
                 data.fill(T::from_float(0.0));
                 return;
             }
-            dsp.sync(&dsp_params);
-            let bp = bit_perfect.load(Ordering::Relaxed);
-            let vol_lock = direct_volume_lock.load(Ordering::Relaxed);
-            let rg = if bp {
-                1.0
-            } else {
-                f32::from_bits(rg_gain.load(Ordering::Relaxed)).clamp(0.1, 4.0)
-            };
-            let target_gain = if vol_lock {
-                rg
-            } else {
-                volume_to_gain(
-                    f32::from_bits(volume.load(Ordering::Relaxed)),
-                    linear_volume.load(Ordering::Relaxed),
-                ) * rg
-            };
-            let mut sum_sq_l = 0.0_f32;
-            let mut sum_sq_r = 0.0_f32;
-            let mut sum_lr = 0.0_f32;
-            let mut peak_l = 0.0_f32;
-            let mut peak_r = 0.0_f32;
-            let mut frame_count = 0_usize;
-
-            for frame in data.chunks_mut(channels) {
-                smoothed_gain += (target_gain - smoothed_gain) * gain_alpha;
-                let effective_gain = if vol_lock && bp && (smoothed_gain - 1.0).abs() < 1e-5 {
-                    1.0
-                } else {
-                    smoothed_gain
-                };
-                if consumer.occupied_len() >= channels {
-                    let mut raw_l = 0.0_f32;
-                    let mut raw_r = 0.0_f32;
-                    let mut extras = [0.0_f32; 6];
-                    for ch_idx in 0..channels {
-                        let s = consumer.try_pop().unwrap_or(0.0);
-                        if ch_idx == 0 {
-                            raw_l = s;
-                        } else if ch_idx == 1 {
-                            raw_r = s;
-                        } else if ch_idx - 2 < extras.len() {
-                            extras[ch_idx - 2] = s;
-                        }
-                    }
-                    if channels == 1 {
-                        raw_r = raw_l;
-                    }
-                    // Bypass stereo-only DSP on discrete >2-channel output to avoid
-                    // phase/latency skew between FL/FR and C/LFE/Ls/Rs.
-                    let (proc_l, proc_r) = if bp || channels > 2 {
-                        (raw_l, raw_r)
-                    } else {
-                        dsp.process_stereo(raw_l, raw_r)
-                    };
-                    for (ch_idx, sample) in frame.iter_mut().enumerate() {
-                        let out = if ch_idx == 0 {
-                            proc_l
-                        } else if ch_idx == 1 {
-                            proc_r
-                        } else if ch_idx - 2 < extras.len() {
-                            extras[ch_idx - 2]
-                        } else {
-                            0.0
-                        };
-                        *sample = T::from_float(out * effective_gain);
-                    }
-                    // Tap full-resolution pre-fader musical signal (muted gently only if muted)
-                    let vis_scale = if target_gain <= 0.0001 { 0.12 } else { 1.0 };
-                    let left = proc_l * vis_scale;
-                    let right = proc_r * vis_scale;
-                    visual_tap.push_callback_frame(&mut write_cursor, left, right);
-                    sum_sq_l += left * left;
-                    sum_sq_r += right * right;
-                    sum_lr += left * right;
-                    peak_l = peak_l.max(left.abs());
-                    peak_r = peak_r.max(right.abs());
-                    frame_count += 1;
-                } else {
-                    for sample in frame.iter_mut() {
-                        *sample = T::from_float(0.0);
-                    }
-                    visual_tap.push_callback_frame(&mut write_cursor, 0.0, 0.0);
-                }
-            }
-
-            if frame_count > 0 {
-                // Single batched atomic update per callback buffer (eliminates up to 192k atomic RMW/sec)
-                played_frames.fetch_add(frame_count as u64, Ordering::Relaxed);
-                let n = frame_count as f32;
-                let rms_l = (sum_sq_l / n).sqrt().min(1.0);
-                let rms_r = (sum_sq_r / n).sqrt().min(1.0);
-                let denom = (sum_sq_l * sum_sq_r).sqrt();
-                let corr = if denom > 1e-7 {
-                    (sum_lr / denom).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                visual_tap.commit(
-                    write_cursor,
-                    rms_l,
-                    rms_r,
-                    peak_l.min(1.0),
-                    peak_r.min(1.0),
-                    corr,
-                );
-            } else {
-                visual_tap.commit(write_cursor, 0.0, 0.0, 0.0, 0.0, 0.0);
-            }
+            processor.process_interleaved_frames(&mut consumer, data, channels);
         },
         move |error| {
             if matches!(
@@ -4662,5 +4822,58 @@ mod tests {
         let (bl, br) =
             downmix_multichannel_frame(&ls_only, SurroundDownmixMode::BinauralHeadphone, false);
         assert!(bl > br && br > 0.05);
+    }
+
+    #[test]
+    fn audio_callback_processor_processes_stereo_and_flushes_on_seek() {
+        let (mut prod, mut cons) = HeapRb::<f32>::new(64).split();
+        for _ in 0..8 {
+            let _ = prod.try_push(0.5);
+            let _ = prod.try_push(-0.25);
+        }
+
+        let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let rg_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let linear_volume = Arc::new(AtomicBool::new(true));
+        let bit_perfect = Arc::new(AtomicBool::new(true));
+        let direct_volume_lock = Arc::new(AtomicBool::new(true));
+        let visual_tap = Arc::new(VisualTap::new());
+        visual_tap.set_active(true);
+        let dsp_params = Arc::new(SharedDspParams::new(&DspConfig::default()));
+        let played_frames = Arc::new(AtomicU64::new(0));
+        let seek_generation = Arc::new(AtomicU64::new(0));
+        let seek_acked_generation = Arc::new(AtomicU64::new(0));
+
+        let mut proc = AudioCallbackProcessor::new(
+            48_000,
+            volume,
+            rg_gain,
+            linear_volume,
+            bit_perfect,
+            direct_volume_lock,
+            Arc::clone(&visual_tap),
+            dsp_params,
+            Arc::clone(&played_frames),
+            Arc::clone(&seek_generation),
+            Arc::clone(&seek_acked_generation),
+        );
+
+        let mut out = [(0.0_f32, 0.0_f32); 4];
+        proc.process_stereo_frames(&mut cons, 4, |fi, l, r| {
+            out[fi] = (l, r);
+        });
+        assert_eq!(played_frames.load(Ordering::Relaxed), 4);
+        assert_eq!(out[0], (0.5, -0.25));
+        assert_eq!(out[3], (0.5, -0.25));
+        let (rms_l, rms_r, peak_l, peak_r, _) = visual_tap.levels();
+        assert!((rms_l - 0.5).abs() < 1e-5 && (rms_r - 0.25).abs() < 1e-5);
+        assert!((peak_l - 0.5).abs() < 1e-5 && (peak_r - 0.25).abs() < 1e-5);
+
+        // Trigger a seek flush: remaining queued samples must be discarded and generation acked
+        assert!(cons.occupied_len() > 0);
+        seek_generation.store(7, Ordering::Release);
+        proc.check_seek_flush(&mut cons);
+        assert_eq!(cons.occupied_len(), 0);
+        assert_eq!(seek_acked_generation.load(Ordering::Acquire), 7);
     }
 }

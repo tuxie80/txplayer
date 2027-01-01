@@ -595,28 +595,30 @@ impl StreamAnalyzer {
     }
 
     fn accumulate_fft(&mut self) {
-        let mut re = vec![0.0_f64; FFT_SIZE];
-        let mut im = vec![0.0_f64; FFT_SIZE];
+        let mut re = vec![0.0_f32; FFT_SIZE];
+        let mut im = vec![0.0_f32; FFT_SIZE];
         let mut energy = 0.0_f64;
         for (slot, (&s, &w)) in re
             .iter_mut()
             .zip(self.fft_ring.iter().zip(self.fft_window.iter()))
         {
             let v = s * w;
-            *slot = v;
+            *slot = v as f32;
             energy += v * v;
         }
         // Skip silent passages so they don't dilute spectral bandwidth readings
         if (energy / FFT_SIZE as f64).sqrt() < 1e-4 {
             return;
         }
-        fft_radix2(&mut re, &mut im);
+        crate::fft::fft_f32(&mut re, &mut im, false);
         let scale = 2.0 / (FFT_SIZE as f64 * 0.5); // compensate Hann coherent gain 0.5
         for (acc, (&r, &i)) in self
             .fft_accum
             .iter_mut()
             .zip(re.iter().zip(im.iter()))
         {
+            let r = r as f64;
+            let i = i as f64;
             let mag = (r * r + i * i).sqrt() * scale;
             // Accumulate power so loud passages don't hide ultrasonic harmonics
             *acc += mag * mag;
@@ -879,49 +881,6 @@ fn linear_to_db(v: f64) -> f64 {
         -120.0
     } else {
         20.0 * v.log10()
-    }
-}
-
-/// In-place iterative Cooley-Tukey radix-2 FFT (`n` must be a power of 2).
-fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let ang = -2.0 * PI / len as f64;
-        let wlen_r = ang.cos();
-        let wlen_i = ang.sin();
-        let half = len / 2;
-        for start in (0..n).step_by(len) {
-            let mut wr = 1.0;
-            let mut wi = 0.0;
-            for k in 0..half {
-                let u_r = re[start + k];
-                let u_i = im[start + k];
-                let v_r = re[start + k + half] * wr - im[start + k + half] * wi;
-                let v_i = re[start + k + half] * wi + im[start + k + half] * wr;
-                re[start + k] = u_r + v_r;
-                im[start + k] = u_i + v_i;
-                re[start + k + half] = u_r - v_r;
-                im[start + k + half] = u_i - v_i;
-                let next_wr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
     }
 }
 

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::fft::fft_f64;
 use crate::plugins::{
     ConcertTuning, DitherMode, DspConfig, EQ_FREQS_HZ, IrPreset, MAX_PARAMETRIC_BANDS,
     ParametricBand, ParametricFilterKind,
@@ -406,60 +407,6 @@ pub fn compute_eq_response_curve(cfg: &DspConfig, points: usize) -> Vec<f32> {
 const CONV_BLOCK: usize = 512;
 const CONV_FFT: usize = CONV_BLOCK * 2; // 1024-pt overlap-add
 const CONV_MAX_TAPS: usize = 16_384; // up to 32 partitions
-
-/// In-place radix-2 Cooley-Tukey FFT (`inverse = false` for forward, `true` for inverse with 1/N scaling).
-fn fft_f64(re: &mut [f64], im: &mut [f64], inverse: bool) {
-    let n = re.len();
-    debug_assert!(n.is_power_of_two() && im.len() == n);
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2;
-    while len <= n {
-        let half = len >> 1;
-        let ang = sign * TAU / len as f64;
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
-        let mut i = 0;
-        while i < n {
-            let mut w_re = 1.0;
-            let mut w_im = 0.0;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
-    if inverse {
-        let inv_n = 1.0 / n as f64;
-        for (r, i) in re.iter_mut().zip(im.iter_mut()) {
-            *r *= inv_n;
-            *i *= inv_n;
-        }
-    }
-}
 
 /// Pure-Rust `.wav` Impulse Response loader (16/24/32-bit int & 32-bit float PCM, mono or stereo).
 /// Automatically resamples to `target_sr` and caps cleanly to `CONV_MAX_TAPS`.

@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -444,9 +443,19 @@ impl Library {
             .get(&track.id)
             .copied()
             .filter(|&i| self.tracks.get(i).is_some_and(|t| t.id == track.id))
-            .or_else(|| self.tracks.iter().position(|item| item.id == track.id));
+            .or_else(|| self.tracks.iter().position(|item| item.id == track.id))
+            .or_else(|| {
+                let target_key = crate::metadata::normalized_path_key(&track.path);
+                self.tracks.iter().position(|item| {
+                    cue_starts_match(item.cue_start, track.cue_start)
+                        && crate::metadata::normalized_path_key(&item.path) == target_key
+                })
+            });
         if let Some(idx) = existing_idx {
             let existing = &mut self.tracks[idx];
+            // Preserve existing ID across hash-algorithm migrations so saved playlists,
+            // favorites, collections, ratings, and play history are never orphaned.
+            track.id = existing.id;
             // Preserve user listening stats, ratings, custom tags, ReplayGain & audio analysis across rescans!
             track.play_count = existing.play_count.max(track.play_count);
             if track.last_played_at.is_none() {
@@ -2019,16 +2028,29 @@ pub(crate) fn save_store_to_path(store: &LibraryStore, path: &Path) {
     }
 }
 
+static NEXT_UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn cue_starts_match(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= 0.01,
+        _ => false,
+    }
+}
+
 fn unique_id(label: &str, salt: u64) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    label.hash(&mut hasher);
-    salt.hash(&mut hasher);
+    let seq = NEXT_UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    nanos.hash(&mut hasher);
-    hasher.finish().max(2)
+    let mut buf = Vec::with_capacity(label.len() + 33);
+    buf.extend_from_slice(label.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&salt.to_le_bytes());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&nanos.to_le_bytes());
+    crate::metadata::stable_hash_u64(&buf).max(2)
 }
 
 pub fn collect_supported_files(path: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -2713,5 +2735,69 @@ mod tests {
         assert!(LibraryStore::import_backup_json(&future_path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_preserves_legacy_track_id_across_rescan_migration() {
+        let mut lib = Library::default();
+        let legacy_id = 0x1111_2222_3333_4444_u64;
+        let mut legacy = sample_track(legacy_id, "/music/Chopin/Nocturne.flac", "Old Title");
+        legacy.play_count = 7;
+        legacy.rating = 10;
+        legacy.custom_tags = vec!["reference".into()];
+        lib.upsert(legacy);
+        lib.toggle_favorite(legacy_id);
+        let pl_id = lib.create_playlist("Favorites".into());
+        lib.add_tracks_to_playlist(pl_id, &[legacy_id]);
+        let col_id = lib.create_collection("Master".into(), "".into(), 0);
+        lib.add_tracks_to_collection(col_id, &[legacy_id]);
+
+        // Simulate rescan producing a new deterministic stable_hash_u64 ID for the same path
+        let new_stable_id = crate::metadata::track_id(Path::new("/music/Chopin/Nocturne.flac"));
+        assert_ne!(new_stable_id, legacy_id);
+        let rescanned = sample_track(new_stable_id, "/music/Chopin/Nocturne.flac", "Updated Title");
+        lib.upsert(rescanned);
+
+        assert_eq!(lib.tracks.len(), 1);
+        let kept = lib.get_by_id(legacy_id).expect("legacy ID must be preserved");
+        assert_eq!(kept.id, legacy_id);
+        assert_eq!(kept.title, "Updated Title");
+        assert_eq!(kept.play_count, 7);
+        assert_eq!(kept.rating, 10);
+        assert_eq!(kept.custom_tags, vec!["reference".to_string()]);
+        assert!(lib.favorites.contains(&legacy_id));
+        assert_eq!(lib.playlist(pl_id).unwrap().track_ids, vec![legacy_id]);
+        assert_eq!(lib.collection(col_id).unwrap().track_ids, vec![legacy_id]);
+        assert!(lib.get_by_id(new_stable_id).is_none());
+
+        // CUE virtual tracks sharing the same file path but different cue_start stay distinct,
+        // while a CUE track with matching cue_start (within 0.01s) preserves its legacy ID.
+        let mut cue1 = sample_track(5001, "/music/Album.flac", "Movement I");
+        cue1.cue_start = Some(0.0);
+        let mut cue2 = sample_track(5002, "/music/Album.flac", "Movement II");
+        cue2.cue_start = Some(180.0);
+        lib.upsert(cue1);
+        lib.upsert(cue2);
+        assert_eq!(lib.tracks.len(), 3);
+
+        let mut cue2_rescan = sample_track(9999, "/music/Album.flac", "Movement II (Remastered)");
+        cue2_rescan.cue_start = Some(180.005);
+        lib.upsert(cue2_rescan);
+        assert_eq!(lib.tracks.len(), 3);
+        assert_eq!(
+            lib.get_by_id(5002).unwrap().title,
+            "Movement II (Remastered)"
+        );
+    }
+
+    #[test]
+    fn unique_id_produces_distinct_ids_across_rapid_identical_calls() {
+        let mut seen = HashSet::with_capacity(100);
+        for _ in 0..100 {
+            let id = unique_id("Same Playlist", 42);
+            assert!(id >= 2);
+            assert!(seen.insert(id), "duplicate unique_id generated: {id}");
+        }
+        assert_eq!(seen.len(), 100);
     }
 }

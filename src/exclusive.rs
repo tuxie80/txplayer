@@ -140,7 +140,7 @@ pub mod wasapi {
 
     use anyhow::{Result, anyhow};
     use crossbeam_channel::Sender;
-    use ringbuf::traits::{Consumer, Observer, Split};
+    use ringbuf::traits::Split;
     use ringbuf::{HeapCons, HeapProd, HeapRb};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -165,8 +165,8 @@ pub mod wasapi {
     };
     use windows::core::w;
 
-    use crate::audio::{AudioEvent, VisualTap, volume_to_gain};
-    use crate::dsp::{RealtimeDsp, SharedDspParams};
+    use crate::audio::{AudioCallbackProcessor, AudioEvent, VisualTap};
+    use crate::dsp::SharedDspParams;
 
     const CMD_NONE: u8 = 0;
     const CMD_PLAY: u8 = 1;
@@ -525,21 +525,19 @@ pub mod wasapi {
                         let _ = render.ReleaseBuffer(buf_frames, 0);
                     }
 
-                    let mut dsp = RealtimeDsp::new(target_rate, &dsp_params);
-                    let mut seen_gen = seek_generation.load(Ordering::Acquire);
-                    seek_acked_generation.store(seen_gen, Ordering::Release);
-                    let mut write_cursor = visual_tap.write_pos.load(Ordering::Relaxed);
-                    let mut smoothed_gain = if direct_volume_lock.load(Ordering::Relaxed) {
-                        1.0
-                    } else {
-                        volume_to_gain(
-                            f32::from_bits(volume.load(Ordering::Relaxed)),
-                            linear_volume.load(Ordering::Relaxed),
-                        )
-                    };
-                    let gain_alpha =
-                        (1.0 - (-1.0_f32 / (target_rate.max(8_000) as f32 * 0.0045)).exp())
-                            .clamp(0.0005, 0.05);
+                    let mut processor = AudioCallbackProcessor::new(
+                        target_rate,
+                        volume,
+                        rg_gain,
+                        linear_volume,
+                        bit_perfect,
+                        direct_volume_lock,
+                        visual_tap,
+                        dsp_params,
+                        played_frames,
+                        seek_generation,
+                        seek_acked_generation,
+                    );
                     let mut active_client = ActiveClientGuard {
                         client: &client,
                         started: false,
@@ -547,13 +545,7 @@ pub mod wasapi {
                     let wait_handles = [t_ctrl_ev.raw(), t_audio_ev.raw()];
 
                     while !t_stop.load(Ordering::Acquire) {
-                        let generation = seek_generation.load(Ordering::Acquire);
-                        if generation != seen_gen {
-                            consumer.clear();
-                            dsp.reset_state();
-                            seen_gen = generation;
-                            seek_acked_generation.store(seen_gen, Ordering::Release);
-                        }
+                        processor.check_seek_flush(&mut consumer);
 
                         match t_cmd.swap(CMD_NONE, Ordering::AcqRel) {
                             CMD_PLAY => active_client.start(),
@@ -579,78 +571,17 @@ pub mod wasapi {
                             continue;
                         }
 
-                        let generation = seek_generation.load(Ordering::Acquire);
-                        if generation != seen_gen {
-                            consumer.clear();
-                            dsp.reset_state();
-                            seen_gen = generation;
-                            seek_acked_generation.store(seen_gen, Ordering::Release);
-                        }
+                        processor.check_seek_flush(&mut consumer);
 
                         let Ok(ptr_buf) = render.GetBuffer(buf_frames) else {
                             reopen_needed.store(true, Ordering::Release);
                             break;
                         };
 
-                        dsp.sync(&dsp_params);
-                        let bp = bit_perfect.load(Ordering::Relaxed);
-                        let vol_lock = direct_volume_lock.load(Ordering::Relaxed);
-                        let rg = if bp {
-                            1.0
-                        } else {
-                            f32::from_bits(rg_gain.load(Ordering::Relaxed)).clamp(0.1, 4.0)
-                        };
-                        let target_gain = if vol_lock {
-                            rg
-                        } else {
-                            volume_to_gain(
-                                f32::from_bits(volume.load(Ordering::Relaxed)),
-                                linear_volume.load(Ordering::Relaxed),
-                            ) * rg
-                        };
-
-                        let mut sum_sq_l = 0.0_f32;
-                        let mut sum_sq_r = 0.0_f32;
-                        let mut sum_lr = 0.0_f32;
-                        let mut peak_l = 0.0_f32;
-                        let mut peak_r = 0.0_f32;
-                        let mut frame_count = 0usize;
-
-                        let frames = buf_frames as usize;
-                        for fi in 0..frames {
-                            smoothed_gain += (target_gain - smoothed_gain) * gain_alpha;
-                            let effective_gain =
-                                if vol_lock && bp && (smoothed_gain - 1.0).abs() < 1e-5 {
-                                    1.0
-                                } else {
-                                    smoothed_gain
-                                };
-
-                            let (out_l, out_r) = if consumer.occupied_len() >= channels {
-                                let raw_l = consumer.try_pop().unwrap_or(0.0);
-                                let raw_r = consumer.try_pop().unwrap_or(0.0);
-                                let (proc_l, proc_r) = if bp {
-                                    (raw_l, raw_r)
-                                } else {
-                                    dsp.process_stereo(raw_l, raw_r)
-                                };
-                                let vis_scale = if target_gain <= 0.0001 { 0.12 } else { 1.0 };
-                                let vl = proc_l * vis_scale;
-                                let vr = proc_r * vis_scale;
-                                visual_tap.push_callback_frame(&mut write_cursor, vl, vr);
-                                sum_sq_l += vl * vl;
-                                sum_sq_r += vr * vr;
-                                sum_lr += vl * vr;
-                                peak_l = peak_l.max(vl.abs());
-                                peak_r = peak_r.max(vr.abs());
-                                frame_count += 1;
-                                (proc_l * effective_gain, proc_r * effective_gain)
-                            } else {
-                                visual_tap.push_callback_frame(&mut write_cursor, 0.0, 0.0);
-                                (0.0, 0.0)
-                            };
-
-                            match fmt {
+                        processor.process_stereo_frames(
+                            &mut consumer,
+                            buf_frames as usize,
+                            |fi, out_l, out_r| match fmt {
                                 WasapiSampleFormat::F32 => {
                                     let dst = ptr_buf.add(fi * 8) as *mut f32;
                                     ptr::write_unaligned(dst, out_l.clamp(-1.0, 1.0));
@@ -683,33 +614,12 @@ pub mod wasapi {
                                     ptr::write_unaligned(dst, lv);
                                     ptr::write_unaligned(dst.add(1), rv);
                                 }
-                            }
-                        }
+                            },
+                        );
 
                         if render.ReleaseBuffer(buf_frames, 0).is_err() {
                             reopen_needed.store(true, Ordering::Release);
                             break;
-                        }
-
-                        if frame_count > 0 {
-                            played_frames.fetch_add(frame_count as u64, Ordering::Relaxed);
-                            let n = frame_count as f32;
-                            let rms_l = (sum_sq_l / n).sqrt().min(1.0);
-                            let rms_r = (sum_sq_r / n).sqrt().min(1.0);
-                            let denom = (sum_sq_l * sum_sq_r).sqrt();
-                            let corr = if denom > 1e-7 {
-                                (sum_lr / denom).clamp(-1.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            visual_tap.commit(
-                                write_cursor,
-                                rms_l,
-                                rms_r,
-                                peak_l.min(1.0),
-                                peak_r.min(1.0),
-                                corr,
-                            );
                         }
                     }
 

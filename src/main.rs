@@ -11,6 +11,7 @@ mod debug_log;
 mod dsd;
 mod dsp;
 mod exclusive;
+mod fft;
 mod icons;
 mod ipc;
 mod lan_airplay;
