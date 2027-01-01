@@ -4567,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "txplayer"
-version = "1.13.1"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "cpal",
